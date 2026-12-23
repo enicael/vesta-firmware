@@ -1,0 +1,61 @@
+menu "Vesta Firmware Configuration"
+
+    config VESTA_LED_GPIO
+        int "Onboard RGB LED GPIO"
+        default 48
+        range 0 48
+        help
+            GPIO connected to the onboard addressable RGB LED (WS2812).
+            ESP32-S3-DevKitC-1 v1.0 typically uses GPIO 48; v1.1 uses GPIO 38.
+            Verify on the real board during Stage 1.
+
+    choice VESTA_LED_COLOR_ORDER
+        prompt "RGB LED color order"
+        default VESTA_LED_COLOR_ORDER_GRB
+        help
+            Select the color channel order for the onboard WS2812 LED.
+            Confirm visually on the real board during Stage 1.
+
+        config VESTA_LED_COLOR_ORDER_GRB
+            bool "GRB (WS2812B standard)"
+        config VESTA_LED_COLOR_ORDER_RGB
+            bool "RGB"
+    endchoice
+
+    config VESTA_LED_BRIGHTNESS
+        int "RGB LED brightness (1-255)"
+        default 32
+        range 1 255
+        help
+            Maximum channel intensity for the onboard RGB LED.
+
+    config VESTA_LED_BOOT_SELFTEST
+        bool "Run RGB LED color-order self-test on boot"
+        default y
+        help
+            Cycles Red -> Green -> Blue -> Purple briefly at boot so GPIO
+            and RGB color order can be visually verified on the real board.
+
+    config VESTA_FACTORY_RESET_GPIO
+        int "Physical factory-reset button GPIO (active low)"
+        default 0
+        range 0 48
+        help
+            GPIO of the physical BOOT button used for deliberate factory reset.
+
+    config VESTA_FACTORY_RESET_HOLD_MS
+        int "Factory-reset hold duration (ms)"
+        default 5000
+        range 3000 15000
+        help
+            Minimum continuous hold time in milliseconds to trigger factory reset.
+
+    config VESTA_SOFTAP_PASSWORD
+        string "Individual SoftAP quick-setup password (min 8 chars, empty = derived)"
+        default ""
+        help
+            Per-device WPA2-PSK password for temporary SoftAP quick setup.
+            Leave empty to derive a per-device credential from the chip MAC
+            (never printed to serial logs).
+
+endmenu

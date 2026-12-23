@@ -1,0 +1,9 @@
+# Vesta Firmware — 16 MB Flash Partition Table (ESP32-S3 N16R8)
+# A/B OTA partitions (4 MB each) + isolated NVS for persistent dedup/registry
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x8000,
+otadata,  data, ota,     0x11000,  0x2000,
+phy_init, data, phy,     0x13000,  0x1000,
+ota_0,    app,  ota_0,   0x20000,  0x400000,
+ota_1,    app,  ota_1,   0x420000, 0x400000,
+storage,  data, nvs,     0x820000, 0x10000,

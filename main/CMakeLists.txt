@@ -1,0 +1,24 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "vesta_led.c"
+        "vesta_config.c"
+        "vesta_factory_reset.c"
+        "vesta_wifi.c"
+        "vesta_mqtt.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        nvs_flash
+        esp_wifi
+        esp_event
+        esp_netif
+        esp_http_server
+        esp_timer
+        mqtt
+        mbedtls
+        app_update
+        driver
+        esp_driver_gpio
+        led_strip
+        json
+)

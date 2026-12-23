@@ -1,0 +1,12 @@
+# ESP-IDF build artifacts
+build/
+sdkconfig
+sdkconfig.old
+managed_components/
+
+# Local secrets and certificates (never commit)
+*.pem
+*.key
+*.crt
+*.env
+local_config.json
