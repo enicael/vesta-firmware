@@ -39,6 +39,17 @@ void vesta_wifi_confirm_and_close_softap(void);
 bool vesta_wifi_is_connected(void);
 bool vesta_wifi_is_setup_active(void);
 
+typedef struct {
+    bool connected;
+    bool softap_active;
+    char mode[16];
+    char ip[16];
+    int rssi_dbm;
+    uint8_t channel;
+} vesta_wifi_status_t;
+
+esp_err_t vesta_wifi_get_status(vesta_wifi_status_t *out);
+
 #ifdef __cplusplus
 }
 #endif

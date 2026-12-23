@@ -7,6 +7,7 @@
 #include "esp_ota_ops.h"
 #include "mbedtls/platform_util.h"
 #include "vesta_config.h"
+#include "vesta_dedup.h"
 #include "vesta_factory_reset.h"
 #include "vesta_led.h"
 #include "vesta_mqtt.h"
@@ -112,8 +113,9 @@ void app_main(void)
     ESP_ERROR_CHECK(vesta_led_init());
     vesta_led_set_base_state(VESTA_LED_OFFLINE_OR_SETUP);
 
-    /* 2. NVS & persistent storage partition */
+    /* 2. NVS & persistent storage partition (deduplication store) */
     ESP_ERROR_CHECK(vesta_config_init());
+    ESP_ERROR_CHECK(vesta_dedup_init());
 
     /* 3. Physical-only factory reset (BOOT button long-press) */
     ESP_ERROR_CHECK(vesta_factory_reset_init());

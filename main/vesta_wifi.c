@@ -607,3 +607,47 @@ bool vesta_wifi_is_setup_active(void)
 {
     return s_setup_active;
 }
+
+esp_err_t vesta_wifi_get_status(vesta_wifi_status_t *out)
+{
+    if (!out) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    out->connected = s_connected;
+    out->softap_active = s_setup_active;
+
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    if (esp_wifi_get_mode(&mode) == ESP_OK) {
+        switch (mode) {
+            case WIFI_MODE_STA:   strlcpy(out->mode, "sta", sizeof(out->mode)); break;
+            case WIFI_MODE_AP:    strlcpy(out->mode, "ap", sizeof(out->mode)); break;
+            case WIFI_MODE_APSTA: strlcpy(out->mode, "apsta", sizeof(out->mode)); break;
+            default:              strlcpy(out->mode, "none", sizeof(out->mode)); break;
+        }
+    } else {
+        strlcpy(out->mode, "unknown", sizeof(out->mode));
+    }
+
+    if (!s_connected) {
+        return ESP_OK;
+    }
+
+    esp_netif_t *sta_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (!sta_netif) {
+        return ESP_FAIL;
+    }
+    esp_netif_ip_info_t ip_info = {0};
+    esp_err_t err = esp_netif_get_ip_info(sta_netif, &ip_info);
+    if (err != ESP_OK) {
+        return err;
+    }
+    snprintf(out->ip, sizeof(out->ip), IPSTR, IP2STR(&ip_info.ip));
+
+    wifi_ap_record_t ap_info = {0};
+    if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+        out->rssi_dbm = ap_info.rssi;
+        out->channel = ap_info.primary;
+    }
+    return ESP_OK;
+}

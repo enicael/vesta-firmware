@@ -2,15 +2,14 @@
 
 #include <stdio.h>
 #include <string.h>
-#include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "mqtt_client.h"
+#include "vesta_cmd.h"
 #include "vesta_led.h"
 #include "vesta_time.h"
-#include "vesta_version.h"
 
 static const char *TAG = "vesta_mqtt";
 
@@ -22,6 +21,8 @@ static bool s_net_ready = false;
 static bool s_mqtt_connected = false;
 static uint32_t s_retry_count = 0;
 
+static char s_device_id[VESTA_MAX_DEVICE_ID_LEN];
+static char s_broker_host[96];
 static char s_topic_cmd[96];
 static char s_topic_resp[96];
 static char s_topic_avail[96];
@@ -55,25 +56,21 @@ static void mqtt_reconnect_timer_cb(void *arg)
     esp_mqtt_client_reconnect(s_client);
 }
 
-static void publish_stage1_rejected(const char *command_id)
+esp_err_t vesta_mqtt_publish_resp(const char *json_payload)
 {
-    cJSON *root = cJSON_CreateObject();
-    if (!root) {
+    if (!s_client || !s_mqtt_connected || !json_payload) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    int msg_id = esp_mqtt_client_publish(s_client, s_topic_resp, json_payload, 0, 1, 0);
+    return (msg_id >= 0) ? ESP_OK : ESP_FAIL;
+}
+
+void vesta_mqtt_get_broker_host(char *out, size_t out_len)
+{
+    if (!out || out_len == 0) {
         return;
     }
-    cJSON_AddNumberToObject(root, "version", VESTA_PROTOCOL_VERSION);
-    if (command_id && command_id[0] != '\0') {
-        cJSON_AddStringToObject(root, "command_id", command_id);
-    }
-    cJSON_AddStringToObject(root, "status", "rejected");
-    cJSON_AddStringToObject(root, "reason", "stage1_transport_only");
-
-    char *payload = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (payload) {
-        esp_mqtt_client_publish(s_client, s_topic_resp, payload, 0, 1, 0);
-        cJSON_free(payload);
-    }
+    strlcpy(out, s_broker_host[0] ? s_broker_host : "<none>", out_len);
 }
 
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
@@ -115,25 +112,17 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
             }
             break;
 
-        case MQTT_EVENT_DATA: {
-            vesta_led_pulse_state(VESTA_LED_PROCESSING, 400);
-            char cmd_id[65] = {0};
-            if (event->data && event->data_len > 0 && event->data_len <= 2048) {
-                cJSON *doc = cJSON_ParseWithLength(event->data, (size_t)event->data_len);
-                if (doc) {
-                    const cJSON *id_item = cJSON_GetObjectItemCaseSensitive(doc, "command_id");
-                    if (cJSON_IsString(id_item) && id_item->valuestring) {
-                        strlcpy(cmd_id, id_item->valuestring, sizeof(cmd_id));
-                    }
-                    cJSON_Delete(doc);
-                }
-            }
-            ESP_LOGI(TAG, "Received MQTT message on cmd topic (len=%d); rejecting in Stage 1.1",
-                     event->data_len);
-            publish_stage1_rejected(cmd_id);
-            vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        case MQTT_EVENT_DATA:
+            vesta_cmd_handle_message(s_device_id,
+                                     event->topic,
+                                     event->topic_len,
+                                     event->data,
+                                     event->data_len,
+                                     event->total_data_len,
+                                     event->current_data_offset,
+                                     event->retain != 0,
+                                     vesta_mqtt_publish_resp);
             break;
-        }
 
         case MQTT_EVENT_ERROR:
             ESP_LOGE(TAG, "MQTT/TLS transport error (type=%d, tls_err=0x%x, conn_ret=%d)",
@@ -178,6 +167,8 @@ esp_err_t vesta_mqtt_configure(const vesta_config_t *cfg, vesta_mqtt_state_cb_t 
     vesta_mqtt_stop();
     s_state_cb = cb;
 
+    strlcpy(s_device_id, cfg->device_id, sizeof(s_device_id));
+    vesta_config_format_safe_broker_log(cfg->mqtt_uri, s_broker_host, sizeof(s_broker_host));
     snprintf(s_topic_cmd, sizeof(s_topic_cmd), "vesta/%s/cmd", cfg->device_id);
     snprintf(s_topic_resp, sizeof(s_topic_resp), "vesta/%s/resp", cfg->device_id);
     snprintf(s_topic_avail, sizeof(s_topic_avail), "vesta/%s/availability", cfg->device_id);
@@ -225,6 +216,9 @@ esp_err_t vesta_mqtt_configure(const vesta_config_t *cfg, vesta_mqtt_state_cb_t 
             .disable_auto_reconnect = true,
             .timeout_ms = 10000,
         },
+        .task = {
+            .stack_size = 8192,
+        },
     };
 
     s_client = esp_mqtt_client_init(&mqtt_cfg);
@@ -236,10 +230,8 @@ esp_err_t vesta_mqtt_configure(const vesta_config_t *cfg, vesta_mqtt_state_cb_t 
                                                    mqtt_event_handler, NULL));
 
     /* A03: Never log full broker URI (strip any userinfo/path/query) */
-    char safe_broker[96] = {0};
-    vesta_config_format_safe_broker_log(cfg->mqtt_uri, safe_broker, sizeof(safe_broker));
     ESP_LOGI(TAG, "MQTT/TLS client configured (device_id=%s, broker_host=%s, custom_ca=%s)",
-             cfg->device_id, safe_broker, s_ca_pem[0] ? "yes" : "no");
+             s_device_id, s_broker_host, s_ca_pem[0] ? "yes" : "no");
     return ESP_OK;
 }
 

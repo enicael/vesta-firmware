@@ -1,0 +1,632 @@
+#include "vesta_cmd.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "cJSON.h"
+#include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "sdkconfig.h"
+#include "vesta_dedup.h"
+#include "vesta_led.h"
+#include "vesta_mqtt.h"
+#include "vesta_time.h"
+#include "vesta_version.h"
+#include "vesta_wifi.h"
+
+static const char *TAG = "vesta_cmd";
+
+#define VESTA_CMD_MAX_PAYLOAD_LEN 2048
+#define VESTA_CMD_MIN_TIMEOUT_MS  100U
+#define VESTA_CMD_MAX_TIMEOUT_MS  60000U
+
+const char *vesta_cmd_status_to_str(vesta_cmd_status_t status)
+{
+    switch (status) {
+        case VESTA_CMD_STATUS_RECEIVED:   return "received";
+        case VESTA_CMD_STATUS_PROCESSING: return "processing";
+        case VESTA_CMD_STATUS_SUCCESS:    return "success";
+        case VESTA_CMD_STATUS_UNVERIFIED: return "unverified";
+        case VESTA_CMD_STATUS_FAILED:     return "failed";
+        case VESTA_CMD_STATUS_TIMEOUT:    return "timeout";
+        case VESTA_CMD_STATUS_REJECTED:   return "rejected";
+        case VESTA_CMD_STATUS_DUPLICATE:  return "duplicate";
+        default:                          return "failed";
+    }
+}
+
+static const char *reset_reason_to_str(esp_reset_reason_t reason)
+{
+    switch (reason) {
+        case ESP_RST_POWERON:   return "poweron";
+        case ESP_RST_EXT:       return "external";
+        case ESP_RST_SW:        return "software";
+        case ESP_RST_PANIC:     return "panic";
+        case ESP_RST_INT_WDT:   return "int_wdt";
+        case ESP_RST_TASK_WDT:  return "task_wdt";
+        case ESP_RST_WDT:       return "wdt";
+        case ESP_RST_DEEPSLEEP: return "deepsleep";
+        case ESP_RST_BROWNOUT:  return "brownout";
+        case ESP_RST_SDIO:      return "sdio";
+        case ESP_RST_USB:       return "usb";
+        case ESP_RST_JTAG:      return "jtag";
+        default:                return "unknown";
+    }
+}
+
+static vesta_cmd_type_t parse_allowlisted_command(const char *name)
+{
+    if (!name) return VESTA_CMD_UNKNOWN;
+    if (strcmp(name, "system.status") == 0)    return VESTA_CMD_SYSTEM_STATUS;
+    if (strcmp(name, "device.discover") == 0)  return VESTA_CMD_DEVICE_DISCOVER;
+    if (strcmp(name, "device.presence") == 0)  return VESTA_CMD_DEVICE_PRESENCE;
+    if (strcmp(name, "device.wake") == 0)      return VESTA_CMD_DEVICE_WAKE;
+    if (strcmp(name, "device.power.on") == 0)  return VESTA_CMD_DEVICE_POWER_ON;
+    if (strcmp(name, "device.power.off") == 0) return VESTA_CMD_DEVICE_POWER_OFF;
+    if (strcmp(name, "firmware.update") == 0)  return VESTA_CMD_FIRMWARE_UPDATE;
+    return VESTA_CMD_UNKNOWN;
+}
+
+static bool is_valid_id_string(const char *s, size_t max_len)
+{
+    if (!s || s[0] == '\0') {
+        return false;
+    }
+    size_t len = 0;
+    for (const char *p = s; *p != '\0'; p++, len++) {
+        if (len >= max_len) {
+            return false;
+        }
+        unsigned char c = (unsigned char)*p;
+        bool ok = (isalnum(c) || c == '-' || c == '_' || c == '.' || c == ':');
+        if (!ok) {
+            return false;
+        }
+    }
+    return len > 0;
+}
+
+static bool json_get_exact_int64(const cJSON *item, int64_t *out_val)
+{
+    if (!cJSON_IsNumber(item) || !out_val) {
+        return false;
+    }
+    double d = item->valuedouble;
+    if (!isfinite(d) || floor(d) != d) {
+        return false;
+    }
+    if (d < -9007199254740991.0 || d > 9007199254740991.0) {
+        return false;
+    }
+    *out_val = (int64_t)d;
+    return true;
+}
+
+static bool is_allowed_envelope_key(const char *key)
+{
+    if (!key) return false;
+    return strcmp(key, "version") == 0 ||
+           strcmp(key, "command_id") == 0 ||
+           strcmp(key, "vesta_id") == 0 ||
+           strcmp(key, "command") == 0 ||
+           strcmp(key, "target") == 0 ||
+           strcmp(key, "timeout_ms") == 0 ||
+           strcmp(key, "expires_at") == 0 ||
+           strcmp(key, "params") == 0;
+}
+
+static void publish_response(vesta_cmd_publish_fn_t publish_fn,
+                             const char *channel_vesta_id,
+                             const char *command_id,
+                             const char *command_name,
+                             const char *target,
+                             vesta_cmd_status_t status,
+                             const char *reason,
+                             cJSON *data_obj_owned)
+{
+    if (!publish_fn) {
+        if (data_obj_owned) {
+            cJSON_Delete(data_obj_owned);
+        }
+        return;
+    }
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        if (data_obj_owned) {
+            cJSON_Delete(data_obj_owned);
+        }
+        return;
+    }
+
+    cJSON_AddNumberToObject(root, "version", VESTA_PROTOCOL_VERSION);
+    if (command_id && command_id[0] != '\0') {
+        cJSON_AddStringToObject(root, "command_id", command_id);
+    }
+    if (channel_vesta_id && channel_vesta_id[0] != '\0') {
+        cJSON_AddStringToObject(root, "vesta_id", channel_vesta_id);
+    }
+    if (command_name && command_name[0] != '\0') {
+        cJSON_AddStringToObject(root, "command", command_name);
+    }
+    if (target && target[0] != '\0') {
+        cJSON_AddStringToObject(root, "target", target);
+    }
+    cJSON_AddStringToObject(root, "status", vesta_cmd_status_to_str(status));
+    cJSON_AddNumberToObject(root, "timestamp", (double)(int64_t)time(NULL));
+    if (reason && reason[0] != '\0') {
+        cJSON_AddStringToObject(root, "reason", reason);
+    }
+    if (data_obj_owned) {
+        cJSON_AddItemToObject(root, "data", data_obj_owned);
+    }
+
+    char *payload = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (payload) {
+        publish_fn(payload);
+        cJSON_free(payload);
+    }
+}
+
+static void execute_system_status(const vesta_cmd_envelope_t *env,
+                                  int64_t start_us,
+                                  vesta_cmd_status_t *out_status,
+                                  const char **out_reason,
+                                  cJSON **out_data)
+{
+    *out_status = VESTA_CMD_STATUS_FAILED;
+    *out_reason = "internal_error";
+    *out_data = NULL;
+
+    cJSON *data = cJSON_CreateObject();
+    if (!data) {
+        *out_reason = "out_of_memory";
+        return;
+    }
+
+    bool all_verified = true;
+
+    cJSON_AddStringToObject(data, "firmware_version", VESTA_FIRMWARE_VERSION);
+    cJSON_AddNumberToObject(data, "protocol_version", VESTA_PROTOCOL_VERSION);
+    cJSON_AddStringToObject(data, "hardware", VESTA_HARDWARE_TARGET);
+    cJSON_AddNumberToObject(data, "uptime_s", (double)(esp_timer_get_time() / 1000000LL));
+
+    bool time_synced = vesta_time_is_synced();
+    time_t now = 0;
+    time(&now);
+    struct tm tm_utc = {0};
+    gmtime_r(&now, &tm_utc);
+    char iso[32] = {0};
+    strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+    cJSON_AddBoolToObject(data, "time_synced", time_synced);
+    cJSON_AddStringToObject(data, "time_utc", iso);
+    if (!time_synced) {
+        all_verified = false;
+    }
+
+    /* Live Wi-Fi telemetry (no credentials) */
+    vesta_wifi_status_t wifi_st = {0};
+    esp_err_t wifi_err = vesta_wifi_get_status(&wifi_st);
+    cJSON *wifi_obj = cJSON_AddObjectToObject(data, "wifi");
+    if (wifi_obj) {
+        cJSON_AddBoolToObject(wifi_obj, "connected", wifi_st.connected);
+        cJSON_AddStringToObject(wifi_obj, "mode", wifi_st.mode);
+        cJSON_AddBoolToObject(wifi_obj, "softap_active", wifi_st.softap_active);
+        cJSON_AddStringToObject(wifi_obj, "ip", wifi_st.ip);
+        cJSON_AddNumberToObject(wifi_obj, "rssi_dbm", wifi_st.rssi_dbm);
+        cJSON_AddNumberToObject(wifi_obj, "channel", wifi_st.channel);
+    }
+    if (wifi_err != ESP_OK || !wifi_st.connected || wifi_st.ip[0] == '\0') {
+        all_verified = false;
+    }
+
+    /* Live MQTT telemetry (sanitized broker host only, no credentials/URI) */
+    char safe_broker[96] = {0};
+    vesta_mqtt_get_broker_host(safe_broker, sizeof(safe_broker));
+    cJSON *mqtt_obj = cJSON_AddObjectToObject(data, "mqtt");
+    if (mqtt_obj) {
+        cJSON_AddBoolToObject(mqtt_obj, "connected", vesta_mqtt_is_connected());
+        cJSON_AddStringToObject(mqtt_obj, "broker_host", safe_broker);
+    }
+
+    /* Live memory stats */
+    cJSON *mem_obj = cJSON_AddObjectToObject(data, "memory");
+    if (mem_obj) {
+        cJSON_AddNumberToObject(mem_obj, "free_heap_bytes", (double)esp_get_free_heap_size());
+        cJSON_AddNumberToObject(mem_obj, "min_free_heap_bytes",
+                                (double)esp_get_minimum_free_heap_size());
+    }
+
+    /* Running OTA partition */
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    cJSON *ota_obj = cJSON_AddObjectToObject(data, "ota");
+    if (ota_obj) {
+        cJSON_AddStringToObject(ota_obj, "running_partition",
+                                running ? running->label : "unknown");
+#ifdef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+        cJSON_AddBoolToObject(ota_obj, "rollback_enabled", true);
+#else
+        cJSON_AddBoolToObject(ota_obj, "rollback_enabled", false);
+#endif
+    }
+    if (!running) {
+        all_verified = false;
+    }
+
+    /* Persistent deduplication store stats */
+    uint16_t dedup_count = 0, dedup_cap = 0;
+    vesta_dedup_get_stats(&dedup_count, &dedup_cap);
+    cJSON *dedup_obj = cJSON_AddObjectToObject(data, "dedup");
+    if (dedup_obj) {
+        cJSON_AddStringToObject(dedup_obj, "partition", "storage");
+        cJSON_AddNumberToObject(dedup_obj, "stored_entries", dedup_count);
+        cJSON_AddNumberToObject(dedup_obj, "capacity", dedup_cap);
+    }
+
+    cJSON_AddStringToObject(data, "reset_reason", reset_reason_to_str(esp_reset_reason()));
+    cJSON_AddBoolToObject(data, "verified", all_verified);
+
+    int64_t elapsed_ms = (esp_timer_get_time() - start_us) / 1000LL;
+    if (elapsed_ms > (int64_t)env->timeout_ms) {
+        *out_status = VESTA_CMD_STATUS_TIMEOUT;
+        *out_reason = "execution_timeout";
+        *out_data = data;
+        return;
+    }
+
+    if (all_verified) {
+        *out_status = VESTA_CMD_STATUS_SUCCESS;
+        *out_reason = NULL;
+    } else {
+        *out_status = VESTA_CMD_STATUS_UNVERIFIED;
+        *out_reason = "partial_telemetry_unverified";
+    }
+    *out_data = data;
+}
+
+void vesta_cmd_handle_message(const char *channel_vesta_id,
+                              const char *topic,
+                              int topic_len,
+                              const char *data,
+                              int data_len,
+                              int total_data_len,
+                              int current_offset,
+                              bool retain,
+                              vesta_cmd_publish_fn_t publish_fn)
+{
+    int64_t start_us = esp_timer_get_time();
+
+    if (!channel_vesta_id || channel_vesta_id[0] == '\0') {
+        return;
+    }
+
+    /* 1. Verify topic strictly matches this unit's authenticated channel */
+    char expected_topic[96] = {0};
+    int exp_len = snprintf(expected_topic, sizeof(expected_topic), "vesta/%s/cmd",
+                           channel_vesta_id);
+    if (!topic || topic_len != exp_len || memcmp(topic, expected_topic, (size_t)exp_len) != 0) {
+        ESP_LOGW(TAG, "Ignoring message on unexpected topic");
+        return;
+    }
+
+    /* 2. Contract v0.1: Commands must never be retained on the broker */
+    if (retain) {
+        ESP_LOGW(TAG, "Rejecting retained MQTT command message");
+        publish_response(publish_fn, channel_vesta_id, NULL, NULL, NULL,
+                         VESTA_CMD_STATUS_REJECTED, "retained_command_rejected", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        return;
+    }
+
+    /* 3. Guard payload size and reject fragmented frames */
+    if (!data || data_len <= 0 || data_len > VESTA_CMD_MAX_PAYLOAD_LEN ||
+        total_data_len != data_len || current_offset != 0) {
+        ESP_LOGW(TAG, "Rejecting command: invalid size/fragmentation (len=%d, total=%d, off=%d)",
+                 data_len, total_data_len, current_offset);
+        publish_response(publish_fn, channel_vesta_id, NULL, NULL, NULL,
+                         VESTA_CMD_STATUS_REJECTED, "invalid_payload_size", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        return;
+    }
+
+    /* 4. Parse JSON root object */
+    cJSON *root = cJSON_ParseWithLength(data, (size_t)data_len);
+    if (!root || !cJSON_IsObject(root)) {
+        if (root) cJSON_Delete(root);
+        ESP_LOGW(TAG, "Rejecting command: malformed JSON");
+        publish_response(publish_fn, channel_vesta_id, NULL, NULL, NULL,
+                         VESTA_CMD_STATUS_REJECTED, "malformed_json", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        return;
+    }
+
+    /* Allocate envelope on heap to keep MQTT task stack lean */
+    vesta_cmd_envelope_t *env = calloc(1, sizeof(vesta_cmd_envelope_t));
+    if (!env) {
+        cJSON_Delete(root);
+        publish_response(publish_fn, channel_vesta_id, NULL, NULL, NULL,
+                         VESTA_CMD_STATUS_FAILED, "out_of_memory", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        return;
+    }
+
+    /* Best-effort extraction of command_id/command/target for rejection correlation */
+    const cJSON *j_cmd_id = cJSON_GetObjectItemCaseSensitive(root, "command_id");
+    if (cJSON_IsString(j_cmd_id) && j_cmd_id->valuestring) {
+        strlcpy(env->command_id, j_cmd_id->valuestring, sizeof(env->command_id));
+    }
+    const cJSON *j_cmd = cJSON_GetObjectItemCaseSensitive(root, "command");
+    if (cJSON_IsString(j_cmd) && j_cmd->valuestring) {
+        strlcpy(env->command_name, j_cmd->valuestring, sizeof(env->command_name));
+    }
+    const cJSON *j_target = cJSON_GetObjectItemCaseSensitive(root, "target");
+    if (cJSON_IsString(j_target) && j_target->valuestring) {
+        strlcpy(env->target, j_target->valuestring, sizeof(env->target));
+    }
+
+    /* 5. Strict schema check: reject unknown top-level envelope keys */
+    for (const cJSON *child = root->child; child != NULL; child = child->next) {
+        if (!is_allowed_envelope_key(child->string)) {
+            ESP_LOGW(TAG, "Rejecting command: unknown envelope field");
+            publish_response(publish_fn, channel_vesta_id, env->command_id,
+                             env->command_name, env->target,
+                             VESTA_CMD_STATUS_REJECTED, "unknown_envelope_field", NULL);
+            vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+            goto cleanup;
+        }
+    }
+
+    /* 6. Validate version */
+    int64_t version_val = 0;
+    const cJSON *j_ver = cJSON_GetObjectItemCaseSensitive(root, "version");
+    if (!json_get_exact_int64(j_ver, &version_val) || version_val != VESTA_PROTOCOL_VERSION) {
+        ESP_LOGW(TAG, "Rejecting command: invalid protocol version");
+        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                         env->command_name, env->target,
+                         VESTA_CMD_STATUS_REJECTED, "invalid_version", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        goto cleanup;
+    }
+    env->version = (int)version_val;
+
+    /* 7. Validate command_id */
+    if (!cJSON_IsString(j_cmd_id) || !is_valid_id_string(j_cmd_id->valuestring, 64)) {
+        ESP_LOGW(TAG, "Rejecting command: invalid command_id");
+        publish_response(publish_fn, channel_vesta_id, NULL,
+                         env->command_name, env->target,
+                         VESTA_CMD_STATUS_REJECTED, "invalid_command_id", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        goto cleanup;
+    }
+
+    /* 8. Validate vesta_id bound to authenticated channel identity */
+    const cJSON *j_vesta_id = cJSON_GetObjectItemCaseSensitive(root, "vesta_id");
+    if (!cJSON_IsString(j_vesta_id) || !is_valid_id_string(j_vesta_id->valuestring, 32)) {
+        ESP_LOGW(TAG, "Rejecting command %s: invalid vesta_id", env->command_id);
+        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                         env->command_name, env->target,
+                         VESTA_CMD_STATUS_REJECTED, "invalid_vesta_id", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        goto cleanup;
+    }
+    strlcpy(env->vesta_id, j_vesta_id->valuestring, sizeof(env->vesta_id));
+    if (strcmp(env->vesta_id, channel_vesta_id) != 0) {
+        ESP_LOGW(TAG, "Rejecting command %s: vesta_id mismatch against channel identity",
+                 env->command_id);
+        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                         env->command_name, env->target,
+                         VESTA_CMD_STATUS_REJECTED, "vesta_id_channel_mismatch", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        goto cleanup;
+    }
+
+    /* 9. Validate command against closed allowlist */
+    if (!cJSON_IsString(j_cmd) || j_cmd->valuestring[0] == '\0') {
+        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                         NULL, env->target,
+                         VESTA_CMD_STATUS_REJECTED, "invalid_command", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        goto cleanup;
+    }
+    env->command_type = parse_allowlisted_command(env->command_name);
+    if (env->command_type == VESTA_CMD_UNKNOWN) {
+        ESP_LOGW(TAG, "Rejecting command %s: '%s' not in closed allowlist",
+                 env->command_id, env->command_name);
+        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                         env->command_name, env->target,
+                         VESTA_CMD_STATUS_REJECTED, "unknown_command", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        goto cleanup;
+    }
+
+    /* 10. Validate target */
+    if (!cJSON_IsString(j_target) || !is_valid_id_string(j_target->valuestring, 64)) {
+        ESP_LOGW(TAG, "Rejecting command %s: invalid target", env->command_id);
+        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                         env->command_name, NULL,
+                         VESTA_CMD_STATUS_REJECTED, "invalid_target", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        goto cleanup;
+    }
+
+    /* 11. Validate timeout_ms */
+    int64_t timeout_val = 0;
+    const cJSON *j_timeout = cJSON_GetObjectItemCaseSensitive(root, "timeout_ms");
+    if (!json_get_exact_int64(j_timeout, &timeout_val) ||
+        timeout_val < (int64_t)VESTA_CMD_MIN_TIMEOUT_MS ||
+        timeout_val > (int64_t)VESTA_CMD_MAX_TIMEOUT_MS) {
+        ESP_LOGW(TAG, "Rejecting command %s: invalid timeout_ms", env->command_id);
+        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                         env->command_name, env->target,
+                         VESTA_CMD_STATUS_REJECTED, "invalid_timeout_ms", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        goto cleanup;
+    }
+    env->timeout_ms = (uint32_t)timeout_val;
+
+    /* 12. Validate expires_at (absolute Unix epoch seconds) */
+    int64_t expires_val = 0;
+    const cJSON *j_expires = cJSON_GetObjectItemCaseSensitive(root, "expires_at");
+    if (!json_get_exact_int64(j_expires, &expires_val) || expires_val <= 0) {
+        ESP_LOGW(TAG, "Rejecting command %s: invalid expires_at", env->command_id);
+        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                         env->command_name, env->target,
+                         VESTA_CMD_STATUS_REJECTED, "invalid_expires_at", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        goto cleanup;
+    }
+    env->expires_at = expires_val;
+
+    /* 13. Validate optional params object */
+    const cJSON *j_params = cJSON_GetObjectItemCaseSensitive(root, "params");
+    if (j_params != NULL && !cJSON_IsObject(j_params)) {
+        ESP_LOGW(TAG, "Rejecting command %s: params must be JSON object", env->command_id);
+        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                         env->command_name, env->target,
+                         VESTA_CMD_STATUS_REJECTED, "invalid_params", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        goto cleanup;
+    }
+
+    /* 14. Persistent deduplication check (survives reconnect & reboot) */
+    vesta_dedup_record_t prev_rec = {0};
+    if (vesta_dedup_lookup(env->command_id, &prev_rec)) {
+        bool ambiguous = (prev_rec.state == VESTA_DEDUP_ENTRY_IN_FLIGHT);
+        vesta_cmd_status_t orig_st = ambiguous
+            ? VESTA_CMD_STATUS_UNVERIFIED
+            : (vesta_cmd_status_t)prev_rec.final_status;
+
+        ESP_LOGW(TAG, "Duplicate command_id=%s (prior_state=%s, original_status=%s)",
+                 env->command_id,
+                 ambiguous ? "in_flight_interrupted" : "completed",
+                 vesta_cmd_status_to_str(orig_st));
+
+        cJSON *dup_data = cJSON_CreateObject();
+        if (dup_data) {
+            cJSON_AddStringToObject(dup_data, "duplicate_of", env->command_id);
+            cJSON_AddStringToObject(dup_data, "prior_state",
+                                    ambiguous ? "in_flight_interrupted" : "completed");
+            cJSON_AddStringToObject(dup_data, "original_status",
+                                    vesta_cmd_status_to_str(orig_st));
+            cJSON_AddBoolToObject(dup_data, "ambiguous", ambiguous);
+            cJSON_AddNumberToObject(dup_data, "recorded_at", (double)prev_rec.recorded_at);
+        }
+
+        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                         env->command_name, env->target,
+                         VESTA_CMD_STATUS_DUPLICATE,
+                         ambiguous ? "duplicate_after_ambiguous_interruption"
+                                   : "duplicate_command_id",
+                         dup_data);
+        goto cleanup;
+    }
+
+    /* 15. Absolute expiration check against synchronized wall-clock time */
+    if (!vesta_time_is_synced()) {
+        ESP_LOGW(TAG, "Rejecting command %s: wall-clock not synced", env->command_id);
+        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                         env->command_name, env->target,
+                         VESTA_CMD_STATUS_REJECTED, "clock_not_synced", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        goto cleanup;
+    }
+
+    int64_t now = (int64_t)time(NULL);
+    if (now >= env->expires_at) {
+        ESP_LOGW(TAG, "Rejecting expired command_id=%s (now=%lld >= expires_at=%lld)",
+                 env->command_id, (long long)now, (long long)env->expires_at);
+        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                         env->command_name, env->target,
+                         VESTA_CMD_STATUS_REJECTED, "command_expired", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        goto cleanup;
+    }
+
+    /* 16. Command-specific validation & Stage 2 dispatch */
+    if (env->command_type != VESTA_CMD_SYSTEM_STATUS) {
+        ESP_LOGW(TAG, "Rejecting allowlisted command %s (%s): not implemented in Stage 2",
+                 env->command_id, env->command_name);
+        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                         env->command_name, env->target,
+                         VESTA_CMD_STATUS_REJECTED, "command_not_implemented_in_stage2", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        goto cleanup;
+    }
+
+    if (strcmp(env->target, "self") != 0 && strcmp(env->target, channel_vesta_id) != 0) {
+        ESP_LOGW(TAG, "Rejecting system.status %s: invalid target '%s'",
+                 env->command_id, env->target);
+        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                         env->command_name, env->target,
+                         VESTA_CMD_STATUS_REJECTED, "invalid_target", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        goto cleanup;
+    }
+
+    if (j_params != NULL && j_params->child != NULL) {
+        ESP_LOGW(TAG, "Rejecting system.status %s: unexpected params", env->command_id);
+        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                         env->command_name, env->target,
+                         VESTA_CMD_STATUS_REJECTED, "unexpected_params", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        goto cleanup;
+    }
+
+    /* 17. Write-ahead persist IN_FLIGHT record before execution */
+    esp_err_t dedup_err = vesta_dedup_begin(env->command_id, env->expires_at, now,
+                                            (uint8_t)VESTA_CMD_STATUS_PROCESSING);
+    if (dedup_err != ESP_OK) {
+        ESP_LOGE(TAG, "Aborting command %s: failed to persist dedup record (%s)",
+                 env->command_id, esp_err_to_name(dedup_err));
+        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                         env->command_name, env->target,
+                         VESTA_CMD_STATUS_FAILED, "dedup_persist_failed", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        goto cleanup;
+    }
+
+    /* 18. Emit received -> processing -> execute -> final status */
+    ESP_LOGI(TAG, "Accepted command_id=%s cmd=%s target=%s timeout=%lums",
+             env->command_id, env->command_name, env->target,
+             (unsigned long)env->timeout_ms);
+
+    publish_response(publish_fn, channel_vesta_id, env->command_id,
+                     env->command_name, env->target,
+                     VESTA_CMD_STATUS_RECEIVED, NULL, NULL);
+
+    vesta_led_pulse_state(VESTA_LED_PROCESSING, 500);
+    publish_response(publish_fn, channel_vesta_id, env->command_id,
+                     env->command_name, env->target,
+                     VESTA_CMD_STATUS_PROCESSING, NULL, NULL);
+
+    vesta_cmd_status_t final_status = VESTA_CMD_STATUS_FAILED;
+    const char *final_reason = NULL;
+    cJSON *resp_data = NULL;
+    execute_system_status(env, start_us, &final_status, &final_reason, &resp_data);
+
+    vesta_dedup_complete(env->command_id, (uint8_t)final_status, (int64_t)time(NULL));
+
+    if (final_status == VESTA_CMD_STATUS_SUCCESS) {
+        vesta_led_pulse_state(VESTA_LED_SUCCESS, 1200);
+    } else if (final_status == VESTA_CMD_STATUS_FAILED ||
+               final_status == VESTA_CMD_STATUS_TIMEOUT) {
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1200);
+    }
+
+    ESP_LOGI(TAG, "Completed command_id=%s status=%s",
+             env->command_id, vesta_cmd_status_to_str(final_status));
+
+    publish_response(publish_fn, channel_vesta_id, env->command_id,
+                     env->command_name, env->target,
+                     final_status, final_reason, resp_data);
+
+cleanup:
+    free(env);
+    cJSON_Delete(root);
+}

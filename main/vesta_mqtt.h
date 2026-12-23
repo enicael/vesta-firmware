@@ -29,6 +29,8 @@ esp_err_t vesta_mqtt_configure(const vesta_config_t *cfg, vesta_mqtt_state_cb_t 
 void vesta_mqtt_stop(void);
 void vesta_mqtt_on_network_ready(bool ready);
 bool vesta_mqtt_is_connected(void);
+esp_err_t vesta_mqtt_publish_resp(const char *json_payload);
+void vesta_mqtt_get_broker_host(char *out, size_t out_len);
 
 #ifdef __cplusplus
 }

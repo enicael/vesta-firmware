@@ -325,6 +325,19 @@ esp_err_t vesta_config_erase_all(void)
         return check_wifi;
     }
 
+    esp_err_t check_dedup = nvs_open_from_partition("storage", "vesta_dedup",
+                                                    NVS_READONLY, &verify_h);
+    if (check_dedup == ESP_OK) {
+        nvs_close(verify_h);
+        ESP_LOGE(TAG, "Verification failed: storage/vesta_dedup still exists after erase");
+        return ESP_FAIL;
+    }
+    if (check_dedup != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGE(TAG, "Verification error checking storage/vesta_dedup: %s",
+                 esp_err_to_name(check_dedup));
+        return check_dedup;
+    }
+
     ESP_LOGW(TAG, "Factory reset verified: default NVS (incl. Wi-Fi driver) and storage erased");
     return ESP_OK;
 }

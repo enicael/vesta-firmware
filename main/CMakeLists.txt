@@ -7,6 +7,8 @@ idf_component_register(
         "vesta_wifi.c"
         "vesta_mqtt.c"
         "vesta_time.c"
+        "vesta_dedup.c"
+        "vesta_cmd.c"
     INCLUDE_DIRS "."
     REQUIRES
         nvs_flash
