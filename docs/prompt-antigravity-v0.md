@@ -23,3 +23,7 @@ Critério de pronto da v0: comando enviado pelo servidor, executado na rede loca
 ## Observação dele (23/12/2026): limpar a placa antes
 
 A placa já foi usada em outros projetos. Antes de começar, o roteiro inclui limpar a flash por completo e confirmar os 16 MB internos disponíveis, para o projeto nascer sem resíduo de firmware anterior. Registrar no relatório da primeira etapa o comando de limpeza usado e o espaço confirmado.
+
+## Atualização dele (23/12/2026): subir no Git
+
+Ao concluir cada etapa verificável, subir o trabalho para o repositório github.com/enicael/vesta-firmware, com commit descritivo da etapa, para a Mandy ter acesso ao que foi criado e o Codex auditar sobre o código publicado. Push de etapa concluída está autorizado por ele nesta instrução; tag e release continuam dependendo da palavra explícita dele.
