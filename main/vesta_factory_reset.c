@@ -36,9 +36,23 @@ static void factory_reset_task(void *arg)
                 ESP_LOGW(TAG, "Deliberate physical factory reset triggered (%lu ms)",
                          (unsigned long)held_ms);
                 vesta_led_set_base_state(VESTA_LED_ERROR);
-                vesta_config_erase_all();
-                vTaskDelay(pdMS_TO_TICKS(1000));
-                esp_restart();
+
+                /* A04: Verify erase result before announcing success or rebooting */
+                esp_err_t err = vesta_config_erase_all();
+                if (err == ESP_OK) {
+                    ESP_LOGW(TAG, "Factory reset succeeded and verified; rebooting");
+                    vTaskDelay(pdMS_TO_TICKS(1000));
+                    esp_restart();
+                } else {
+                    ESP_LOGE(TAG, "Factory reset FAILED (%s); credentials may remain",
+                             esp_err_to_name(err));
+                    /* Wait for button release so user sees solid red error LED */
+                    while (gpio_get_level((gpio_num_t)CONFIG_VESTA_FACTORY_RESET_GPIO) == 0) {
+                        vTaskDelay(pdMS_TO_TICKS(100));
+                    }
+                    held_ms = 0;
+                    warning_active = false;
+                }
             }
         } else {
             if (warning_active) {
@@ -65,7 +79,7 @@ esp_err_t vesta_factory_reset_init(void)
         return err;
     }
 
-    BaseType_t ok = xTaskCreate(factory_reset_task, "vesta_reset", 3072, NULL, 5, NULL);
+    BaseType_t ok = xTaskCreate(factory_reset_task, "vesta_reset", 4096, NULL, 5, NULL);
     if (ok != pdPASS) {
         return ESP_ERR_NO_MEM;
     }

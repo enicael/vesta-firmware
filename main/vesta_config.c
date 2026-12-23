@@ -1,9 +1,11 @@
 #include "vesta_config.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_wifi.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "mbedtls/sha256.h"
@@ -35,7 +37,7 @@ esp_err_t vesta_config_init(void)
         return err;
     }
 
-    /* Also initialize dedicated storage NVS partition for persistent dedup/registry */
+    /* Dedicated storage NVS partition for persistent dedup/registry */
     err = nvs_flash_init_partition("storage");
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_LOGW(TAG, "Storage NVS partition truncated/outdated; reinitializing");
@@ -92,7 +94,51 @@ bool vesta_config_is_valid_mqtts_uri(const char *uri)
     if (!uri) {
         return false;
     }
-    return strncmp(uri, "mqtts://", 8) == 0 && strlen(uri) > 10;
+    if (strncmp(uri, "mqtts://", 8) != 0) {
+        return false;
+    }
+    const char *authority = uri + 8;
+    if (authority[0] == '\0' || authority[0] == '/' || authority[0] == ':') {
+        return false;
+    }
+    /* A03: Reject embedded credentials (@), query strings (?), fragments (#), or whitespace */
+    for (const char *p = authority; *p != '\0'; p++) {
+        if (*p == '@' || *p == '?' || *p == '#' || isspace((unsigned char)*p)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void vesta_config_format_safe_broker_log(const char *uri, char *out, size_t out_len)
+{
+    if (!out || out_len == 0) {
+        return;
+    }
+    if (!uri || uri[0] == '\0') {
+        strlcpy(out, "<none>", out_len);
+        return;
+    }
+    const char *start = strstr(uri, "://");
+    start = start ? (start + 3) : uri;
+
+    /* Strip any userinfo before '@' as defense-in-depth */
+    const char *at = strchr(start, '@');
+    const char *slash = strchr(start, '/');
+    if (at && (!slash || at < slash)) {
+        start = at + 1;
+    }
+
+    size_t i = 0;
+    while (start[i] != '\0' && start[i] != '/' && start[i] != '?' && start[i] != '#' &&
+           i + 1 < out_len) {
+        out[i] = start[i];
+        i++;
+    }
+    out[i] = '\0';
+    if (out[0] == '\0') {
+        strlcpy(out, "<redacted>", out_len);
+    }
 }
 
 esp_err_t vesta_config_load(vesta_config_t *out_cfg)
@@ -107,6 +153,7 @@ esp_err_t vesta_config_load(vesta_config_t *out_cfg)
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &h);
     if (err == ESP_ERR_NVS_NOT_FOUND) {
         out_cfg->provisioned = false;
+        out_cfg->confirmed = false;
         ESP_LOGI(TAG, "No provisioning config in NVS (device_id=%s)", out_cfg->device_id);
         return ESP_OK;
     }
@@ -115,7 +162,8 @@ esp_err_t vesta_config_load(vesta_config_t *out_cfg)
     }
 
     char stored_id[VESTA_MAX_DEVICE_ID_LEN] = {0};
-    if (nvs_read_str_opt(h, "device_id", stored_id, sizeof(stored_id)) == ESP_OK && stored_id[0] != '\0') {
+    if (nvs_read_str_opt(h, "device_id", stored_id, sizeof(stored_id)) == ESP_OK &&
+        stored_id[0] != '\0') {
         strlcpy(out_cfg->device_id, stored_id, sizeof(out_cfg->device_id));
     }
 
@@ -125,23 +173,28 @@ esp_err_t vesta_config_load(vesta_config_t *out_cfg)
     nvs_read_str_opt(h, "mqtt_user", out_cfg->mqtt_user, sizeof(out_cfg->mqtt_user));
     nvs_read_str_opt(h, "mqtt_pass", out_cfg->mqtt_pass, sizeof(out_cfg->mqtt_pass));
     nvs_read_str_opt(h, "mqtt_ca", out_cfg->mqtt_ca_pem, sizeof(out_cfg->mqtt_ca_pem));
+
+    uint8_t confirmed_flag = 0;
+    if (nvs_get_u8(h, "confirmed", &confirmed_flag) != ESP_OK) {
+        confirmed_flag = 0;
+    }
     nvs_close(h);
 
     out_cfg->provisioned = (out_cfg->wifi_ssid[0] != '\0') &&
                            vesta_config_is_valid_mqtts_uri(out_cfg->mqtt_uri);
+    out_cfg->confirmed = out_cfg->provisioned && (confirmed_flag == 1);
 
-    /* Security rule: never log passwords, tokens, or secrets */
-    ESP_LOGI(TAG, "Config loaded: provisioned=%s device_id=%s ssid_set=%s mqtts_uri_set=%s custom_ca=%s",
+    /* Security rule (A03): never log passwords, tokens, or full broker URIs */
+    ESP_LOGI(TAG, "Config loaded: provisioned=%s confirmed=%s device_id=%s custom_ca=%s",
              out_cfg->provisioned ? "yes" : "no",
+             out_cfg->confirmed ? "yes" : "no",
              out_cfg->device_id,
-             out_cfg->wifi_ssid[0] ? "yes" : "no",
-             out_cfg->mqtt_uri[0] ? "yes" : "no",
              out_cfg->mqtt_ca_pem[0] ? "yes" : "no");
 
     return ESP_OK;
 }
 
-esp_err_t vesta_config_save(const vesta_config_t *cfg)
+esp_err_t vesta_config_save(const vesta_config_t *cfg, bool confirmed)
 {
     if (!cfg || cfg->wifi_ssid[0] == '\0' || !vesta_config_is_valid_mqtts_uri(cfg->mqtt_uri)) {
         return ESP_ERR_INVALID_ARG;
@@ -160,35 +213,118 @@ esp_err_t vesta_config_save(const vesta_config_t *cfg)
     if (err == ESP_OK) err = nvs_set_str(h, "mqtt_user", cfg->mqtt_user);
     if (err == ESP_OK) err = nvs_set_str(h, "mqtt_pass", cfg->mqtt_pass);
     if (err == ESP_OK) err = nvs_set_str(h, "mqtt_ca", cfg->mqtt_ca_pem);
+    if (err == ESP_OK) err = nvs_set_u8(h, "confirmed", confirmed ? 1 : 0);
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
 
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "Provisioning config saved to NVS (device_id=%s)", cfg->device_id);
+        ESP_LOGI(TAG, "Provisioning config saved to NVS (device_id=%s, confirmed=%s)",
+                 cfg->device_id, confirmed ? "yes" : "no");
+    }
+    return err;
+}
+
+esp_err_t vesta_config_mark_confirmed(void)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_u8(h, "confirmed", 1);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Provisioning binding marked CONFIRMED in NVS");
     }
     return err;
 }
 
 esp_err_t vesta_config_erase_all(void)
 {
-    nvs_handle_t h;
-    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
-    if (err == ESP_OK) {
-        err = nvs_erase_all(h);
-        if (err == ESP_OK) {
-            err = nvs_commit(h);
-        }
-        nvs_close(h);
-    } else if (err == ESP_ERR_NVS_NOT_FOUND) {
-        err = ESP_OK;
+    /*
+     * A04: Erase ALL persistence sources for credentials:
+     * 1. Clear Wi-Fi driver's persisted config (nvs.net80211) via esp_wifi_restore()
+     * 2. Stop Wi-Fi so driver cannot rewrite NVS during erase
+     * 3. Erase entire default 'nvs' partition (vesta_cfg + nvs.net80211 + any driver keys)
+     * 4. Erase entire 'storage' partition (dedup/registry)
+     * 5. Verify both vesta_cfg and nvs.net80211 are absent before returning ESP_OK
+     */
+    esp_err_t wifi_err = esp_wifi_restore();
+    if (wifi_err != ESP_OK && wifi_err != ESP_ERR_WIFI_NOT_INIT) {
+        ESP_LOGE(TAG, "esp_wifi_restore failed: %s", esp_err_to_name(wifi_err));
+        return wifi_err;
     }
 
-    /* Also wipe persistent dedup/registry storage on factory reset */
-    esp_err_t storage_err = nvs_flash_erase_partition("storage");
-    if (storage_err == ESP_OK) {
-        storage_err = nvs_flash_init_partition("storage");
+    esp_err_t stop_err = esp_wifi_stop();
+    if (stop_err != ESP_OK && stop_err != ESP_ERR_WIFI_NOT_INIT &&
+        stop_err != ESP_ERR_WIFI_NOT_STARTED) {
+        ESP_LOGE(TAG, "esp_wifi_stop failed during reset: %s", esp_err_to_name(stop_err));
+        return stop_err;
     }
 
-    ESP_LOGW(TAG, "Factory reset wiped local credentials and bindings");
-    return (err != ESP_OK) ? err : storage_err;
+    esp_err_t err = nvs_flash_deinit();
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_INITIALIZED) {
+        ESP_LOGE(TAG, "nvs_flash_deinit failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    err = nvs_flash_erase();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_flash_erase (default nvs) failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    err = nvs_flash_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_flash_init after erase failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    err = nvs_flash_deinit_partition("storage");
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_INITIALIZED) {
+        ESP_LOGE(TAG, "nvs_flash_deinit_partition(storage) failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    err = nvs_flash_erase_partition("storage");
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_flash_erase_partition(storage) failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    err = nvs_flash_init_partition("storage");
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_flash_init_partition(storage) failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    /* Explicit post-erase verification */
+    nvs_handle_t verify_h;
+    esp_err_t check_cfg = nvs_open(NVS_NAMESPACE, NVS_READONLY, &verify_h);
+    if (check_cfg == ESP_OK) {
+        nvs_close(verify_h);
+        ESP_LOGE(TAG, "Verification failed: vesta_cfg namespace still exists after erase");
+        return ESP_FAIL;
+    }
+    if (check_cfg != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGE(TAG, "Verification error checking vesta_cfg: %s", esp_err_to_name(check_cfg));
+        return check_cfg;
+    }
+
+    esp_err_t check_wifi = nvs_open("nvs.net80211", NVS_READONLY, &verify_h);
+    if (check_wifi == ESP_OK) {
+        nvs_close(verify_h);
+        ESP_LOGE(TAG, "Verification failed: nvs.net80211 namespace still exists after erase");
+        return ESP_FAIL;
+    }
+    if (check_wifi != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGE(TAG, "Verification error checking nvs.net80211: %s", esp_err_to_name(check_wifi));
+        return check_wifi;
+    }
+
+    ESP_LOGW(TAG, "Factory reset verified: default NVS (incl. Wi-Fi driver) and storage erased");
+    return ESP_OK;
 }

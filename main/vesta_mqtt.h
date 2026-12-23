@@ -8,15 +8,26 @@
 extern "C" {
 #endif
 
+typedef enum {
+    VESTA_MQTT_STATE_DISCONNECTED = 0,
+    VESTA_MQTT_STATE_CONNECTED,
+    VESTA_MQTT_STATE_ERROR,
+} vesta_mqtt_state_t;
+
+typedef void (*vesta_mqtt_state_cb_t)(vesta_mqtt_state_t state);
+
 /**
- * Starts outbound-only MQTT over TLS (mqtts://) client:
+ * Configures (or reconfigures) the outbound-only MQTT over TLS (mqtts://) client:
  * - QoS 1
  * - Last Will & Testament on vesta/<device_id>/availability
  * - Exponential backoff + jitter reconnect
  * - Individual per-device ACL topic namespace
+ * - Never logs full broker URI or credentials (A03)
+ * - Refuses to connect unless SNTP wall-clock time is synchronized (A05)
  */
-esp_err_t vesta_mqtt_start(const vesta_config_t *cfg);
-void vesta_mqtt_on_wifi_state(bool wifi_connected);
+esp_err_t vesta_mqtt_configure(const vesta_config_t *cfg, vesta_mqtt_state_cb_t cb);
+void vesta_mqtt_stop(void);
+void vesta_mqtt_on_network_ready(bool ready);
 bool vesta_mqtt_is_connected(void);
 
 #ifdef __cplusplus
