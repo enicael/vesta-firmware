@@ -22,6 +22,8 @@ static const char *TAG = "vesta_wifi";
 /* A01: Generous HTTP server stack (8 KB) + heap-allocated vesta_config_t */
 #define VESTA_HTTPD_STACK_SIZE          8192
 #define VESTA_SETUP_MAX_WIFI_ATTEMPTS   2
+#define VESTA_WIFI_SCAN_MAX_RAW         32
+#define VESTA_WIFI_SCAN_MAX_RESULTS     20
 
 static vesta_wifi_event_cb_t s_wifi_cb = NULL;
 static vesta_prov_apply_cb_t s_prov_apply_cb = NULL;
@@ -32,6 +34,7 @@ static uint32_t s_retry_count = 0;
 static esp_timer_handle_t s_reconnect_timer = NULL;
 static httpd_handle_t s_setup_httpd = NULL;
 static SemaphoreHandle_t s_prov_lock = NULL;
+static SemaphoreHandle_t s_scan_lock = NULL;
 
 static vesta_prov_state_t s_prov_state = VESTA_PROV_IDLE;
 static char s_prov_detail[160] = "Aguardando configuracao.";
@@ -225,10 +228,274 @@ static void html_escape(const char *src, char *dst, size_t dst_size)
     dst[di] = '\0';
 }
 
+static void json_escape(const char *src, char *dst, size_t dst_size)
+{
+    size_t di = 0;
+    for (size_t si = 0; src && src[si] != '\0' && di + 6 < dst_size; si++) {
+        unsigned char c = (unsigned char)src[si];
+        switch (c) {
+            case '"':  dst[di++] = '\\'; dst[di++] = '"';  break;
+            case '\\': dst[di++] = '\\'; dst[di++] = '\\'; break;
+            case '\b': dst[di++] = '\\'; dst[di++] = 'b';  break;
+            case '\f': dst[di++] = '\\'; dst[di++] = 'f';  break;
+            case '\n': dst[di++] = '\\'; dst[di++] = 'n';  break;
+            case '\r': dst[di++] = '\\'; dst[di++] = 'r';  break;
+            case '\t': dst[di++] = '\\'; dst[di++] = 't';  break;
+            default:
+                if (c < 0x20) {
+                    int n = snprintf(dst + di, dst_size - di, "\\u%04x", (unsigned)c);
+                    if (n > 0 && di + (size_t)n < dst_size) {
+                        di += (size_t)n;
+                    }
+                } else {
+                    dst[di++] = (char)c;
+                }
+                break;
+        }
+    }
+    dst[di] = '\0';
+}
+
+static const char *authmode_to_str(wifi_auth_mode_t mode, bool *wpa3_only, bool *is_open)
+{
+    if (wpa3_only) *wpa3_only = false;
+    if (is_open) *is_open = false;
+
+    switch (mode) {
+        case WIFI_AUTH_OPEN:
+            if (is_open) *is_open = true;
+            return "Aberta";
+        case WIFI_AUTH_WEP:
+            return "WEP";
+        case WIFI_AUTH_WPA_PSK:
+            return "WPA";
+        case WIFI_AUTH_WPA2_PSK:
+            return "WPA2";
+        case WIFI_AUTH_WPA_WPA2_PSK:
+            return "WPA/WPA2";
+        case WIFI_AUTH_ENTERPRISE:
+            return "Enterprise";
+        case WIFI_AUTH_WPA3_PSK:
+            if (wpa3_only) *wpa3_only = true;
+            return "WPA3";
+        case WIFI_AUTH_WPA2_WPA3_PSK:
+            return "WPA2/WPA3";
+        case WIFI_AUTH_WAPI_PSK:
+            return "WAPI";
+        case WIFI_AUTH_OWE:
+            return "OWE";
+        case WIFI_AUTH_WPA3_ENT_192:
+            if (wpa3_only) *wpa3_only = true;
+            return "WPA3-Enterprise";
+        case WIFI_AUTH_WPA3_EXT_PSK:
+            if (wpa3_only) *wpa3_only = true;
+            return "WPA3-EXT";
+        case WIFI_AUTH_WPA3_EXT_PSK_MIXED_MODE:
+            return "WPA2/WPA3-EXT";
+        default:
+            return "Desconhecida";
+    }
+}
+
+typedef struct {
+    char ssid[33];
+    int8_t rssi;
+    uint8_t channel;
+    wifi_auth_mode_t authmode;
+} vesta_scan_entry_t;
+
+static int compare_scan_rssi_desc(const void *a, const void *b)
+{
+    const vesta_scan_entry_t *ea = (const vesta_scan_entry_t *)a;
+    const vesta_scan_entry_t *eb = (const vesta_scan_entry_t *)b;
+    if (eb->rssi != ea->rssi) {
+        return (int)eb->rssi - (int)ea->rssi;
+    }
+    return strcmp(ea->ssid, eb->ssid);
+}
+
+static esp_err_t setup_scan_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    xSemaphoreTake(s_prov_lock, portMAX_DELAY);
+    vesta_prov_state_t st = s_prov_state;
+    xSemaphoreGive(s_prov_lock);
+
+    if (st == VESTA_PROV_TESTING_WIFI) {
+        return httpd_resp_send(req,
+            "{\"ok\":false,\"busy\":true,\"error\":\"Teste de conexao Wi-Fi em andamento. Aguarde concluir para escanear.\",\"networks\":[]}",
+            HTTPD_RESP_USE_STRLEN);
+    }
+
+    if (xSemaphoreTake(s_scan_lock, pdMS_TO_TICKS(5000)) != pdTRUE) {
+        return httpd_resp_send(req,
+            "{\"ok\":false,\"busy\":true,\"error\":\"Escaneamento ja em andamento.\",\"networks\":[]}",
+            HTTPD_RESP_USE_STRLEN);
+    }
+
+    wifi_scan_config_t scan_cfg = {
+        .ssid = NULL,
+        .bssid = NULL,
+        .channel = 0,
+        .show_hidden = false,
+        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
+        .scan_time.active.min = 0,
+        .scan_time.active.max = 100,
+    };
+
+    esp_err_t err = esp_wifi_scan_start(&scan_cfg, true);
+    if (err != ESP_OK) {
+        xSemaphoreGive(s_scan_lock);
+        ESP_LOGW(TAG, "Wi-Fi scan failed to start: %s", esp_err_to_name(err));
+        return httpd_resp_send(req,
+            "{\"ok\":false,\"busy\":false,\"error\":\"Nao foi possivel escanear agora. Tente atualizar ou digite o SSID manualmente.\",\"networks\":[]}",
+            HTTPD_RESP_USE_STRLEN);
+    }
+
+    uint16_t raw_total = 0;
+    esp_wifi_scan_get_ap_num(&raw_total);
+    uint16_t fetch_count = (raw_total > VESTA_WIFI_SCAN_MAX_RAW) ? VESTA_WIFI_SCAN_MAX_RAW : raw_total;
+
+    wifi_ap_record_t *records = NULL;
+    vesta_scan_entry_t *unique = NULL;
+    size_t unique_count = 0;
+
+    if (fetch_count > 0) {
+        records = calloc(fetch_count, sizeof(wifi_ap_record_t));
+        unique = calloc(VESTA_WIFI_SCAN_MAX_RESULTS, sizeof(vesta_scan_entry_t));
+        if (!records || !unique) {
+            if (records) free(records);
+            if (unique) free(unique);
+            esp_wifi_clear_ap_list();
+            xSemaphoreGive(s_scan_lock);
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
+            return ESP_FAIL;
+        }
+
+        if (esp_wifi_scan_get_ap_records(&fetch_count, records) == ESP_OK) {
+            for (uint16_t i = 0; i < fetch_count; i++) {
+                char ssid_buf[33] = {0};
+                memcpy(ssid_buf, records[i].ssid, 32);
+                ssid_buf[32] = '\0';
+                if (ssid_buf[0] == '\0') {
+                    continue;
+                }
+
+                /* Deduplicate by SSID, keeping the strongest RSSI */
+                bool found = false;
+                for (size_t j = 0; j < unique_count; j++) {
+                    if (strcmp(unique[j].ssid, ssid_buf) == 0) {
+                        found = true;
+                        if (records[i].rssi > unique[j].rssi) {
+                            unique[j].rssi = records[i].rssi;
+                            unique[j].channel = records[i].primary;
+                            unique[j].authmode = records[i].authmode;
+                        }
+                        break;
+                    }
+                }
+                if (!found && unique_count < VESTA_WIFI_SCAN_MAX_RESULTS) {
+                    strlcpy(unique[unique_count].ssid, ssid_buf, sizeof(unique[unique_count].ssid));
+                    unique[unique_count].rssi = records[i].rssi;
+                    unique[unique_count].channel = records[i].primary;
+                    unique[unique_count].authmode = records[i].authmode;
+                    unique_count++;
+                }
+            }
+        }
+        free(records);
+    }
+    xSemaphoreGive(s_scan_lock);
+
+    if (unique_count > 1) {
+        qsort(unique, unique_count, sizeof(vesta_scan_entry_t), compare_scan_rssi_desc);
+    }
+
+    ESP_LOGI(TAG, "Portal Wi-Fi 2.4 GHz scan completed: %u unique network(s) found",
+             (unsigned)unique_count);
+
+    const size_t resp_size = 4096;
+    char *resp = calloc(1, resp_size);
+    if (!resp) {
+        if (unique) free(unique);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
+        return ESP_FAIL;
+    }
+
+    size_t pos = 0;
+    pos += (size_t)snprintf(resp + pos, resp_size - pos, "{\"ok\":true,\"networks\":[");
+
+    for (size_t i = 0; i < unique_count && pos + 160 < resp_size; i++) {
+        char esc_ssid[128] = {0};
+        json_escape(unique[i].ssid, esc_ssid, sizeof(esc_ssid));
+        bool wpa3_only = false;
+        bool is_open = false;
+        const char *auth_str = authmode_to_str(unique[i].authmode, &wpa3_only, &is_open);
+
+        int n = snprintf(resp + pos, resp_size - pos,
+                         "%s{\"ssid\":\"%s\",\"rssi\":%d,\"channel\":%u,\"auth\":\"%s\",\"wpa3_only\":%s,\"open\":%s}",
+                         (i > 0) ? "," : "",
+                         esc_ssid,
+                         (int)unique[i].rssi,
+                         (unsigned)unique[i].channel,
+                         auth_str,
+                         wpa3_only ? "true" : "false",
+                         is_open ? "true" : "false");
+        if (n <= 0 || pos + (size_t)n >= resp_size - 4) {
+            break;
+        }
+        pos += (size_t)n;
+    }
+
+    snprintf(resp + pos, resp_size - pos, "]}");
+
+    if (unique) free(unique);
+    esp_err_t send_err = httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+    free(resp);
+    return send_err;
+}
+
 static esp_err_t setup_get_handler(httpd_req_t *req)
 {
-    char *page = calloc(1, 3072);
-    if (!page) {
+    static const char HTML_HEAD[] =
+        "<!DOCTYPE html><html lang='pt-BR'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Vesta - Configuracao Inicial</title>"
+        "<style>"
+        "body{font-family:system-ui,-apple-system,sans-serif;max-width:460px;margin:20px auto;padding:0 16px 32px;background:#0f172a;color:#e2e8f0}"
+        "h1{font-size:1.3rem;margin:0 0 12px}"
+        "label{display:block;margin-top:12px;font-size:.9rem}"
+        "input{width:100%;box-sizing:border-box;padding:10px;margin-top:4px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#f8fafc;font-size:.95rem}"
+        "button.primary{margin-top:18px;width:100%;padding:12px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-weight:600;font-size:.95rem;cursor:pointer}"
+        ".box{padding:10px 12px;border-radius:8px;font-size:.85rem;margin-bottom:14px}"
+        ".hint{font-size:.8rem;color:#94a3b8;margin:6px 0 12px}"
+        ".card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:12px;margin:12px 0}"
+        ".row{display:flex;justify-content:space-between;align-items:center;gap:8px}"
+        ".sec-title{font-size:.92rem;font-weight:600;margin:0}"
+        ".btn-sm{padding:6px 10px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#e2e8f0;font-size:.8rem;cursor:pointer}"
+        ".btn-link{background:none;border:0;color:#60a5fa;padding:6px 0 0;font-size:.82rem;cursor:pointer;text-decoration:underline;text-align:left}"
+        ".net-list{display:flex;flex-direction:column;gap:8px;margin-top:10px;max-height:260px;overflow-y:auto}"
+        ".net-item{width:100%;text-align:left;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#f8fafc;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:10px}"
+        ".net-item:hover,.net-item:focus{border-color:#3b82f6;outline:none}"
+        ".net-item.sel{border-color:#22c55e;background:#052e16}"
+        ".net-ssid{font-weight:600;font-size:.92rem;word-break:break-word}"
+        ".net-meta{font-size:.75rem;color:#94a3b8;margin-top:3px;display:flex;flex-wrap:wrap;gap:6px;align-items:center}"
+        ".badge{display:inline-block;padding:1px 6px;border-radius:4px;font-size:.72rem;background:#334155;color:#e2e8f0}"
+        ".badge.warn{background:#92400e;color:#fef3c7;font-weight:600}"
+        ".badge.open{background:#1e3a8a;color:#dbeafe}"
+        ".sig{text-align:right;white-space:nowrap;font-size:.78rem;color:#cbd5e1}"
+        ".sig-lbl{display:block;font-weight:600}"
+        ".sel-box{display:none;margin-top:12px;padding:10px 12px;border-radius:8px;background:#052e16;border:1px solid #22c55e;font-size:.86rem}"
+        ".warn-note{margin-top:6px;padding:8px;border-radius:6px;background:#78350f;color:#fef3c7;font-size:.78rem}"
+        ".hidden{display:none}"
+        "</style></head><body>"
+        "<h1>Configurar Vesta</h1>";
+
+    const size_t mid_size = 3072;
+    char *mid = calloc(1, mid_size);
+    if (!mid) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
         return ESP_FAIL;
     }
@@ -252,33 +519,117 @@ static esp_err_t setup_get_handler(httpd_req_t *req)
                                    ? "background:#7f1d1d;border:1px solid #ef4444"
                                    : "background:#1e293b;border:1px solid #334155";
 
-    snprintf(page, 3072,
-        "<!DOCTYPE html><html lang='pt-BR'><head><meta charset='utf-8'>"
-        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<title>Vesta - Configuracao Inicial</title>"
-        "<style>body{font-family:system-ui,sans-serif;max-width:440px;margin:24px auto;padding:0 16px;background:#0f172a;color:#e2e8f0}"
-        "h1{font-size:1.3rem}label{display:block;margin-top:12px;font-size:.9rem}"
-        "input{width:100%%;box-sizing:border-box;padding:10px;margin-top:4px;border-radius:8px;border:1px solid #334155;background:#1e293b;color:#f8fafc}"
-        "button{margin-top:18px;width:100%%;padding:12px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer}"
-        ".box{padding:10px 12px;border-radius:8px;font-size:.85rem;margin-bottom:14px;%s}"
-        ".hint{font-size:.8rem;color:#94a3b8;margin-top:6px}</style></head><body>"
-        "<h1>Configurar Vesta</h1>"
-        "<div class='box'><strong>Estado:</strong> %s</div>"
+    snprintf(mid, mid_size,
+        "<div class='box' style='%s'><strong>Estado:</strong> %s</div>"
         "<p class='hint'>A rede de configuracao so sera encerrada apos confirmar Wi-Fi e broker MQTT/TLS.</p>"
+        "<div class='card'>"
+        "<div class='row'><p class='sec-title'>Redes Wi-Fi (2,4 GHz)</p>"
+        "<button type='button' id='btn-scan' class='btn-sm'>Atualizar</button></div>"
+        "<div id='scan-msg' class='hint'>Escaneando redes 2,4 GHz...</div>"
+        "<div id='net-list' class='net-list'></div>"
+        "<button type='button' id='btn-manual' class='btn-link'>Rede oculta ou digitar nome manualmente</button>"
+        "</div>"
         "<form method='POST' action='/save'>"
-        "<label>Rede Wi-Fi (2,4 GHz)<input name='ssid' required maxlength='32' value='%s'></label>"
-        "<label>Senha Wi-Fi<input name='wpass' type='password' maxlength='64'></label>"
+        "<div id='sel-box' class='sel-box'>"
+        "<div class='row'><div><strong>Rede selecionada:</strong> <span id='sel-name'></span></div>"
+        "<button type='button' id='btn-change' class='btn-sm'>Digitar manual</button></div>"
+        "<div id='sel-meta' class='net-meta'></div>"
+        "<div id='sel-warn' class='warn-note hidden'>Atencao: esta rede anuncia WPA3 puro, o que pode barrar a placa dependendo do roteador. Se falhar, configure WPA2/WPA3 misto no roteador.</div>"
+        "</div>"
+        "<label id='ssid-wrap'>Rede Wi-Fi (2,4 GHz ou rede oculta)"
+        "<input id='ssid' name='ssid' required maxlength='32' placeholder='Toque em uma rede acima ou digite o SSID' value='%s'></label>"
+        "<label>Senha Wi-Fi<input id='wpass' name='wpass' type='password' maxlength='64' placeholder='Digite a senha da rede'></label>"
         "<label>Broker MQTT/TLS (mqtts://host:porta)<input name='uri' required placeholder='mqtts://broker.exemplo:8883' maxlength='190' value='%s'></label>"
         "<label>Identificador da Vesta<input name='devid' maxlength='32' placeholder='opcional (padrao da unidade)' value='%s'></label>"
         "<label>Usuario MQTT<input name='muser' maxlength='64' value='%s'></label>"
         "<label>Senha / Token MQTT<input name='mpass' type='password' maxlength='128'></label>"
-        "<button type='submit'>Testar e vincular</button>"
-        "</form></body></html>",
+        "<button class='primary' type='submit'>Testar e vincular</button>"
+        "</form>",
         banner_style, esc_detail, esc_ssid, esc_uri, esc_devid, esc_user);
 
+    static const char HTML_SCRIPT[] =
+        "<script>"
+        "const listEl=document.getElementById('net-list');"
+        "const msgEl=document.getElementById('scan-msg');"
+        "const scanBtn=document.getElementById('btn-scan');"
+        "const manualBtn=document.getElementById('btn-manual');"
+        "const changeBtn=document.getElementById('btn-change');"
+        "const selBox=document.getElementById('sel-box');"
+        "const selName=document.getElementById('sel-name');"
+        "const selMeta=document.getElementById('sel-meta');"
+        "const selWarn=document.getElementById('sel-warn');"
+        "const ssidWrap=document.getElementById('ssid-wrap');"
+        "const ssidIn=document.getElementById('ssid');"
+        "const passIn=document.getElementById('wpass');"
+        "function sigInfo(r){if(r>=-55)return'Excelente';if(r>=-67)return'Bom';if(r>=-77)return'Regular';return'Fraco';}"
+        "function showManual(focus){"
+        "selBox.style.display='none';ssidWrap.classList.remove('hidden');"
+        "document.querySelectorAll('.net-item.sel').forEach(b=>b.classList.remove('sel'));"
+        "passIn.placeholder='Digite a senha da rede';"
+        "if(focus){ssidIn.focus();ssidIn.scrollIntoView({behavior:'smooth',block:'center'});}"
+        "}"
+        "function selectNet(n,btn){"
+        "ssidIn.value=n.ssid;"
+        "document.querySelectorAll('.net-item.sel').forEach(b=>b.classList.remove('sel'));"
+        "if(btn)btn.classList.add('sel');"
+        "selName.textContent=n.ssid;"
+        "selMeta.textContent=n.auth+' | '+sigInfo(n.rssi)+' ('+n.rssi+' dBm) | Canal '+n.channel;"
+        "selWarn.classList.toggle('hidden',!n.wpa3_only);"
+        "selBox.style.display='block';"
+        "ssidWrap.classList.add('hidden');"
+        "passIn.placeholder=n.open?'Rede aberta (deixe em branco)':'Digite a senha de '+n.ssid;"
+        "passIn.focus();passIn.scrollIntoView({behavior:'smooth',block:'center'});"
+        "}"
+        "async function scanNetworks(){"
+        "scanBtn.disabled=true;scanBtn.textContent='Escaneando...';"
+        "msgEl.textContent='Escaneando redes Wi-Fi 2,4 GHz...';"
+        "try{"
+        "const r=await fetch('/scan');const j=await r.json();"
+        "listEl.innerHTML='';"
+        "if(!j.ok){msgEl.textContent=j.error||'Falha ao escanear. Digite o SSID manualmente.';return;}"
+        "if(!j.networks||j.networks.length===0){msgEl.textContent='Nenhuma rede 2,4 GHz encontrada. Tente atualizar ou digite manualmente.';return;}"
+        "msgEl.textContent=j.networks.length+' rede(s) 2,4 GHz encontrada(s). Toque em uma para preencher automaticamente:';"
+        "j.networks.forEach(n=>{"
+        "const b=document.createElement('button');b.type='button';b.className='net-item';"
+        "if(ssidIn.value&&ssidIn.value===n.ssid)b.classList.add('sel');"
+        "const left=document.createElement('div');"
+        "const title=document.createElement('div');title.className='net-ssid';title.textContent=n.ssid;"
+        "const meta=document.createElement('div');meta.className='net-meta';"
+        "const badge=document.createElement('span');badge.className='badge'+(n.wpa3_only?' warn':(n.open?' open':''));"
+        "badge.textContent=n.wpa3_only?(n.auth+' puro'):n.auth;"
+        "const ch=document.createElement('span');ch.textContent='Ch '+n.channel;"
+        "meta.appendChild(badge);meta.appendChild(ch);"
+        "left.appendChild(title);left.appendChild(meta);"
+        "const right=document.createElement('div');right.className='sig';"
+        "const sl=document.createElement('span');sl.className='sig-lbl';sl.textContent=sigInfo(n.rssi);"
+        "const db=document.createElement('span');db.textContent=n.rssi+' dBm';"
+        "right.appendChild(sl);right.appendChild(db);"
+        "b.appendChild(left);b.appendChild(right);"
+        "b.addEventListener('click',()=>selectNet(n,b));"
+        "listEl.appendChild(b);"
+        "});"
+        "}catch(e){msgEl.textContent='Erro ao buscar redes. Voce pode digitar o SSID manualmente abaixo.';}"
+        "finally{scanBtn.disabled=false;scanBtn.textContent='Atualizar';}"
+        "}"
+        "scanBtn.addEventListener('click',scanNetworks);"
+        "manualBtn.addEventListener('click',()=>showManual(true));"
+        "changeBtn.addEventListener('click',()=>showManual(true));"
+        "scanNetworks();"
+        "</script></body></html>";
+
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    esp_err_t err = httpd_resp_send(req, page, HTTPD_RESP_USE_STRLEN);
-    free(page);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t err = httpd_resp_send_chunk(req, HTML_HEAD, HTTPD_RESP_USE_STRLEN);
+    if (err == ESP_OK) {
+        err = httpd_resp_send_chunk(req, mid, HTTPD_RESP_USE_STRLEN);
+    }
+    if (err == ESP_OK) {
+        err = httpd_resp_send_chunk(req, HTML_SCRIPT, HTTPD_RESP_USE_STRLEN);
+    }
+    if (err == ESP_OK) {
+        err = httpd_resp_send_chunk(req, NULL, 0);
+    }
+    free(mid);
     return err;
 }
 
@@ -523,6 +874,11 @@ static esp_err_t start_softap_quick_setup(const vesta_config_t *cfg)
             .method = HTTP_GET,
             .handler = setup_get_handler,
         };
+        const httpd_uri_t get_scan = {
+            .uri = "/scan",
+            .method = HTTP_GET,
+            .handler = setup_scan_handler,
+        };
         const httpd_uri_t get_status = {
             .uri = "/status",
             .method = HTTP_GET,
@@ -534,6 +890,7 @@ static esp_err_t start_softap_quick_setup(const vesta_config_t *cfg)
             .handler = setup_post_handler,
         };
         httpd_register_uri_handler(s_setup_httpd, &get_root);
+        httpd_register_uri_handler(s_setup_httpd, &get_scan);
         httpd_register_uri_handler(s_setup_httpd, &get_status);
         httpd_register_uri_handler(s_setup_httpd, &post_save);
     }
@@ -555,7 +912,8 @@ esp_err_t vesta_wifi_start(const vesta_config_t *cfg,
     s_wifi_cb = wifi_cb;
     s_prov_apply_cb = prov_apply_cb;
     s_prov_lock = xSemaphoreCreateMutex();
-    if (!s_prov_lock) {
+    s_scan_lock = xSemaphoreCreateMutex();
+    if (!s_prov_lock || !s_scan_lock) {
         return ESP_ERR_NO_MEM;
     }
 
