@@ -8,6 +8,7 @@ idf_component_register(
         "vesta_mqtt.c"
         "vesta_time.c"
         "vesta_dedup.c"
+        "vesta_discovery.c"
         "vesta_cmd.c"
     INCLUDE_DIRS "."
     REQUIRES

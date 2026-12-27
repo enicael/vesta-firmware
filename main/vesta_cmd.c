@@ -16,6 +16,7 @@
 #include "esp_timer.h"
 #include "sdkconfig.h"
 #include "vesta_dedup.h"
+#include "vesta_discovery.h"
 #include "vesta_led.h"
 #include "vesta_mqtt.h"
 #include "vesta_time.h"
@@ -29,7 +30,9 @@ static const char *TAG = "vesta_cmd";
 #define VESTA_CMD_MAX_TIMEOUT_MS      60000U
 #define VESTA_CMD_MAX_EXPIRY_WINDOW_S 300LL
 #define VESTA_CMD_QUEUE_DEPTH         8
-#define VESTA_CMD_WORKER_STACK_SIZE   6144
+#define VESTA_CMD_WORKER_STACK_SIZE   8192
+#define VESTA_DISCOVER_MAX_BUDGET_MS  7000LL
+#define VESTA_PRESENCE_MAX_BUDGET_MS  3500LL
 
 typedef struct {
     char channel_vesta_id[33];
@@ -310,6 +313,133 @@ static void execute_system_status(const vesta_cmd_envelope_t *env,
     *out_data = data;
 }
 
+static int64_t compute_probe_deadline_us(int64_t start_us, uint32_t timeout_ms, int64_t max_cap_ms)
+{
+    int64_t safety_margin_ms = (timeout_ms > 2000U) ? 800LL : (int64_t)(timeout_ms / 4U);
+    if (safety_margin_ms < 50LL) {
+        safety_margin_ms = 50LL;
+    }
+    int64_t budget_ms = (int64_t)timeout_ms - safety_margin_ms;
+    if (budget_ms < 50LL) {
+        budget_ms = 50LL;
+    }
+    if (budget_ms > max_cap_ms) {
+        budget_ms = max_cap_ms;
+    }
+    return start_us + budget_ms * 1000LL;
+}
+
+static void execute_device_discover(const vesta_cmd_envelope_t *env,
+                                    int64_t start_us,
+                                    vesta_cmd_status_t *out_status,
+                                    const char **out_reason,
+                                    cJSON **out_data)
+{
+    *out_status = VESTA_CMD_STATUS_FAILED;
+    *out_reason = "internal_error";
+    *out_data = NULL;
+
+    int64_t deadline_us = compute_probe_deadline_us(start_us, env->timeout_ms,
+                                                    VESTA_DISCOVER_MAX_BUDGET_MS);
+    int real_confirmed = 0;
+    cJSON *data = NULL;
+    esp_err_t err = vesta_discovery_run_discover(deadline_us, &real_confirmed, &data);
+    if (err != ESP_OK) {
+        *out_status = VESTA_CMD_STATUS_FAILED;
+        *out_reason = (err == ESP_ERR_NO_MEM) ? "out_of_memory" : "discover_failed";
+        return;
+    }
+
+    int64_t elapsed_ms = (esp_timer_get_time() - start_us) / 1000LL;
+    if (elapsed_ms > (int64_t)env->timeout_ms) {
+        *out_status = VESTA_CMD_STATUS_TIMEOUT;
+        *out_reason = "execution_timeout";
+        *out_data = data;
+        return;
+    }
+
+    if (real_confirmed > 0) {
+        *out_status = VESTA_CMD_STATUS_SUCCESS;
+        *out_reason = NULL;
+    } else {
+        *out_status = VESTA_CMD_STATUS_UNVERIFIED;
+        *out_reason = "no_real_devices_confirmed";
+    }
+    *out_data = data;
+}
+
+static void execute_device_presence(const vesta_cmd_envelope_t *env,
+                                    const char *channel_vesta_id,
+                                    int64_t start_us,
+                                    vesta_cmd_status_t *out_status,
+                                    const char **out_reason,
+                                    cJSON **out_data)
+{
+    *out_status = VESTA_CMD_STATUS_FAILED;
+    *out_reason = "internal_error";
+    *out_data = NULL;
+
+    int64_t deadline_us = compute_probe_deadline_us(start_us, env->timeout_ms,
+                                                    VESTA_PRESENCE_MAX_BUDGET_MS);
+    bool confirmed = false;
+    bool is_simulated = false;
+    bool is_closed_local = false;
+    bool target_unknown = false;
+    cJSON *data = NULL;
+
+    esp_err_t err = vesta_discovery_run_presence(env->target,
+                                                 channel_vesta_id,
+                                                 deadline_us,
+                                                 &confirmed,
+                                                 &is_simulated,
+                                                 &is_closed_local,
+                                                 &target_unknown,
+                                                 &data);
+    if (err != ESP_OK) {
+        *out_status = VESTA_CMD_STATUS_FAILED;
+        *out_reason = (err == ESP_ERR_NO_MEM) ? "out_of_memory" : "presence_failed";
+        return;
+    }
+
+    int64_t elapsed_ms = (esp_timer_get_time() - start_us) / 1000LL;
+    if (elapsed_ms > (int64_t)env->timeout_ms) {
+        *out_status = VESTA_CMD_STATUS_TIMEOUT;
+        *out_reason = "execution_timeout";
+        *out_data = data;
+        return;
+    }
+
+    if (target_unknown) {
+        *out_status = VESTA_CMD_STATUS_REJECTED;
+        *out_reason = "unknown_target_device";
+        *out_data = data;
+        return;
+    }
+
+    if (is_closed_local) {
+        *out_status = VESTA_CMD_STATUS_UNVERIFIED;
+        *out_reason = "closed_for_local_command";
+        *out_data = data;
+        return;
+    }
+
+    if (is_simulated) {
+        *out_status = VESTA_CMD_STATUS_UNVERIFIED;
+        *out_reason = "simulated_device";
+        *out_data = data;
+        return;
+    }
+
+    if (confirmed) {
+        *out_status = VESTA_CMD_STATUS_SUCCESS;
+        *out_reason = NULL;
+    } else {
+        *out_status = VESTA_CMD_STATUS_UNVERIFIED;
+        *out_reason = "device_not_confirmed";
+    }
+    *out_data = data;
+}
+
 static void process_command_job(const vesta_cmd_job_t *job)
 {
     const char *channel_vesta_id = job->channel_vesta_id;
@@ -565,29 +695,44 @@ static void process_command_job(const vesta_cmd_job_t *job)
         goto cleanup;
     }
 
-    /* 16. Command-specific validation & Stage 2 dispatch */
-    if (env->command_type != VESTA_CMD_SYSTEM_STATUS) {
-        ESP_LOGW(TAG, "Rejecting allowlisted command %s (%s): not implemented in Stage 2",
+    /* 16. Command-specific validation & Stage 3 dispatch */
+    if (env->command_type != VESTA_CMD_SYSTEM_STATUS &&
+        env->command_type != VESTA_CMD_DEVICE_DISCOVER &&
+        env->command_type != VESTA_CMD_DEVICE_PRESENCE) {
+        ESP_LOGW(TAG, "Rejecting allowlisted command %s (%s): not implemented in Stage 3",
                  env->command_id, env->command_name);
         publish_response(publish_fn, channel_vesta_id, env->command_id,
                          env->command_name, env->target,
-                         VESTA_CMD_STATUS_REJECTED, "command_not_implemented_in_stage2", NULL);
+                         VESTA_CMD_STATUS_REJECTED, "command_not_implemented_in_stage3", NULL);
         vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
         goto cleanup;
     }
 
-    if (strcmp(env->target, "self") != 0 && strcmp(env->target, channel_vesta_id) != 0) {
-        ESP_LOGW(TAG, "Rejecting system.status %s: invalid target '%s'",
-                 env->command_id, env->target);
-        publish_response(publish_fn, channel_vesta_id, env->command_id,
-                         env->command_name, env->target,
-                         VESTA_CMD_STATUS_REJECTED, "invalid_target", NULL);
-        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
-        goto cleanup;
+    if (env->command_type == VESTA_CMD_SYSTEM_STATUS) {
+        if (strcmp(env->target, "self") != 0 && strcmp(env->target, channel_vesta_id) != 0) {
+            ESP_LOGW(TAG, "Rejecting system.status %s: invalid target '%s'",
+                     env->command_id, env->target);
+            publish_response(publish_fn, channel_vesta_id, env->command_id,
+                             env->command_name, env->target,
+                             VESTA_CMD_STATUS_REJECTED, "invalid_target", NULL);
+            vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+            goto cleanup;
+        }
+    } else if (env->command_type == VESTA_CMD_DEVICE_DISCOVER) {
+        if (strcmp(env->target, "lan") != 0 && strcmp(env->target, "all") != 0 &&
+            strcmp(env->target, "self") != 0 && strcmp(env->target, channel_vesta_id) != 0) {
+            ESP_LOGW(TAG, "Rejecting device.discover %s: invalid target '%s'",
+                     env->command_id, env->target);
+            publish_response(publish_fn, channel_vesta_id, env->command_id,
+                             env->command_name, env->target,
+                             VESTA_CMD_STATUS_REJECTED, "invalid_target", NULL);
+            vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+            goto cleanup;
+        }
     }
 
     if (j_params != NULL && j_params->child != NULL) {
-        ESP_LOGW(TAG, "Rejecting system.status %s: unexpected params", env->command_id);
+        ESP_LOGW(TAG, "Rejecting %s %s: unexpected params", env->command_name, env->command_id);
         publish_response(publish_fn, channel_vesta_id, env->command_id,
                          env->command_name, env->target,
                          VESTA_CMD_STATUS_REJECTED, "unexpected_params", NULL);
@@ -625,7 +770,13 @@ static void process_command_job(const vesta_cmd_job_t *job)
     vesta_cmd_status_t final_status = VESTA_CMD_STATUS_FAILED;
     const char *final_reason = NULL;
     cJSON *resp_data = NULL;
-    execute_system_status(env, start_us, &final_status, &final_reason, &resp_data);
+    if (env->command_type == VESTA_CMD_SYSTEM_STATUS) {
+        execute_system_status(env, start_us, &final_status, &final_reason, &resp_data);
+    } else if (env->command_type == VESTA_CMD_DEVICE_DISCOVER) {
+        execute_device_discover(env, start_us, &final_status, &final_reason, &resp_data);
+    } else if (env->command_type == VESTA_CMD_DEVICE_PRESENCE) {
+        execute_device_presence(env, channel_vesta_id, start_us, &final_status, &final_reason, &resp_data);
+    }
 
     vesta_dedup_complete(env->command_id, (uint8_t)final_status, (int64_t)time(NULL));
 
