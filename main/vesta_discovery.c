@@ -660,6 +660,7 @@ static void probe_mdns(int64_t deadline_us, char *rx_buf, size_t rx_buf_len)
     static const char *const services[] = {
         "_googlecast._tcp.local",
         "_amzn-wplay._tcp.local",
+        "_adb._tcp.local",
         "_rtsp._tcp.local",
         "_onvif._tcp.local",
         "_alexa._tcp.local",
@@ -718,10 +719,11 @@ static void probe_mdns(int64_t deadline_us, char *rx_buf, size_t rx_buf_len)
             port = 8009;
             extract_mdns_txt_fn(ubuf, (size_t)n, fn, sizeof(fn));
         } else if (buf_contains_ci(ubuf, (size_t)n, "_amzn-wplay") ||
+                   buf_contains_ci(ubuf, (size_t)n, "_adb") ||
                    buf_contains_ci(ubuf, (size_t)n, "firetv") ||
                    buf_contains_ci(ubuf, (size_t)n, "fire tv")) {
             kind = VESTA_DEV_KIND_FIRETV;
-            port = 8008;
+            port = 5555;
         } else if (buf_contains_ci(ubuf, (size_t)n, "_onvif") ||
                    buf_contains_ci(ubuf, (size_t)n, "_rtsp") ||
                    buf_contains_ci(ubuf, (size_t)n, "ipcam") ||
@@ -1438,4 +1440,171 @@ esp_err_t vesta_discovery_run_presence(const char *target,
     }
     *out_data = data;
     return ESP_OK;
+}
+
+static bool scan_subnet_for_adb_5555(int64_t deadline_us, uint32_t *out_ipv4_net)
+{
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (!sta) {
+        return false;
+    }
+    esp_netif_ip_info_t info = {0};
+    if (esp_netif_get_ip_info(sta, &info) != ESP_OK || info.ip.addr == 0) {
+        return false;
+    }
+
+    uint32_t self_host = ntohl(info.ip.addr);
+    uint32_t net_base = self_host & 0xFFFFFF00U;
+    uint32_t gw_host = ntohl(info.gw.addr);
+
+    /* Keep concurrency <= 4 sockets to stay safely within CONFIG_LWIP_MAX_SOCKETS=10 */
+    const int batch_max = 4;
+    int socks[4];
+    uint32_t addrs[4];
+
+    for (uint32_t host = 1; host <= 254; ) {
+        if (remaining_budget_ms(deadline_us) <= 150) {
+            break;
+        }
+
+        int count = 0;
+        int max_fd = -1;
+        fd_set wfds;
+        FD_ZERO(&wfds);
+
+        while (host <= 254 && count < batch_max) {
+            uint32_t cand_host = net_base | host;
+            host++;
+            if (cand_host == self_host || cand_host == gw_host) {
+                continue;
+            }
+            int s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (s < 0) {
+                break;
+            }
+            int fl = fcntl(s, F_GETFL, 0);
+            fcntl(s, F_SETFL, fl | O_NONBLOCK);
+
+            struct sockaddr_in dst = {0};
+            dst.sin_family = AF_INET;
+            dst.sin_port = htons(5555);
+            dst.sin_addr.s_addr = htonl(cand_host);
+
+            int rc = connect(s, (struct sockaddr *)&dst, sizeof(dst));
+            if (rc == 0) {
+                /* Immediate connect success */
+                for (int k = 0; k < count; k++) close(socks[k]);
+                close(s);
+                *out_ipv4_net = htonl(cand_host);
+                return true;
+            }
+            if (errno != EINPROGRESS) {
+                close(s);
+                continue;
+            }
+            socks[count] = s;
+            addrs[count] = htonl(cand_host);
+            FD_SET(s, &wfds);
+            if (s > max_fd) max_fd = s;
+            count++;
+        }
+
+        if (count == 0) {
+            continue;
+        }
+
+        int step_ms = clamp_step_timeout_ms(deadline_us, 85);
+        if (step_ms <= 0) {
+            for (int k = 0; k < count; k++) close(socks[k]);
+            break;
+        }
+
+        struct timeval tv = { .tv_sec = step_ms / 1000, .tv_usec = (step_ms % 1000) * 1000 };
+        int ready = select(max_fd + 1, NULL, &wfds, NULL, &tv);
+        bool found = false;
+        uint32_t found_ip = 0;
+
+        if (ready > 0) {
+            for (int k = 0; k < count; k++) {
+                if (FD_ISSET(socks[k], &wfds)) {
+                    int so_err = 0;
+                    socklen_t len = sizeof(so_err);
+                    if (getsockopt(socks[k], SOL_SOCKET, SO_ERROR, &so_err, &len) == 0 &&
+                        so_err == 0) {
+                        found = true;
+                        found_ip = addrs[k];
+                        break;
+                    }
+                }
+            }
+        }
+
+        for (int k = 0; k < count; k++) {
+            close(socks[k]);
+        }
+
+        if (found) {
+            *out_ipv4_net = found_ip;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool vesta_discovery_locate_firetv_adb(int64_t deadline_us, uint32_t *out_ipv4_net)
+{
+    if (!out_ipv4_net || !s_disc_lock) {
+        return false;
+    }
+    *out_ipv4_net = 0;
+
+    /* 1. Fast path: check in-RAM discovery cache */
+    xSemaphoreTake(s_disc_lock, portMAX_DELAY);
+    for (int i = 0; i < VESTA_MAX_TRACKED_DEVICES; i++) {
+        if (s_devices[i].in_use && s_devices[i].kind == VESTA_DEV_KIND_FIRETV &&
+            s_devices[i].ipv4_net != 0) {
+            *out_ipv4_net = s_devices[i].ipv4_net;
+            xSemaphoreGive(s_disc_lock);
+            return true;
+        }
+    }
+    xSemaphoreGive(s_disc_lock);
+
+    if (!vesta_wifi_is_connected()) {
+        return false;
+    }
+
+    /* 2. Quick SSDP + mDNS lookup */
+    char *rx_buf = calloc(1, VESTA_PROBE_RX_BUF_SIZE);
+    if (rx_buf) {
+        probe_ssdp(deadline_us, rx_buf, VESTA_PROBE_RX_BUF_SIZE);
+        probe_mdns(deadline_us, rx_buf, VESTA_PROBE_RX_BUF_SIZE);
+        free(rx_buf);
+    }
+
+    xSemaphoreTake(s_disc_lock, portMAX_DELAY);
+    for (int i = 0; i < VESTA_MAX_TRACKED_DEVICES; i++) {
+        if (s_devices[i].in_use && s_devices[i].kind == VESTA_DEV_KIND_FIRETV &&
+            s_devices[i].ipv4_net != 0) {
+            *out_ipv4_net = s_devices[i].ipv4_net;
+            xSemaphoreGive(s_disc_lock);
+            return true;
+        }
+    }
+    xSemaphoreGive(s_disc_lock);
+
+    /* 3. Bounded local /24 TCP port 5555 fallback (handles routers that filter 2.4/5GHz multicast) */
+    uint32_t adb_ip = 0;
+    if (scan_subnet_for_adb_5555(deadline_us, &adb_ip) && adb_ip != 0) {
+        xSemaphoreTake(s_disc_lock, portMAX_DELAY);
+        record_real_device_locked(VESTA_DEV_KIND_FIRETV, adb_ip, 5555,
+                                  "Fire TV Stick", VESTA_DEV_STATE_PRESENT, VESTA_CONF_HIGH);
+        xSemaphoreGive(s_disc_lock);
+        ESP_LOGI(TAG, "Located Fire TV Stick via local ADB port probe (address kept in RAM only)");
+        *out_ipv4_net = adb_ip;
+        return true;
+    }
+
+    return false;
 }
