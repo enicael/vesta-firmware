@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "mbedtls/platform_util.h"
+#include "vesta_cmd.h"
 #include "vesta_config.h"
 #include "vesta_dedup.h"
 #include "vesta_factory_reset.h"
@@ -33,6 +34,10 @@ static void on_mqtt_state_change(vesta_mqtt_state_t state)
                          esp_err_to_name(err));
             }
         }
+    } else if (state == VESTA_MQTT_STATE_AUTH_ERROR && vesta_wifi_is_setup_active()) {
+        vesta_wifi_set_prov_state(
+            VESTA_PROV_MQTT_AUTH_FAILED,
+            "Erro de autorizacao MQTT/ACL: assinatura do topico de comandos recusada pelo broker. Confira usuario, senha e ACL.");
     } else if (state == VESTA_MQTT_STATE_ERROR && vesta_wifi_is_setup_active()) {
         vesta_wifi_set_prov_state(
             VESTA_PROV_MQTT_FAILED,
@@ -113,9 +118,10 @@ void app_main(void)
     ESP_ERROR_CHECK(vesta_led_init());
     vesta_led_set_base_state(VESTA_LED_OFFLINE_OR_SETUP);
 
-    /* 2. NVS & persistent storage partition (deduplication store) */
+    /* 2. NVS, persistent storage partition (deduplication store) & command worker */
     ESP_ERROR_CHECK(vesta_config_init());
     ESP_ERROR_CHECK(vesta_dedup_init());
+    ESP_ERROR_CHECK(vesta_cmd_init());
 
     /* 3. Physical-only factory reset (BOOT button long-press) */
     ESP_ERROR_CHECK(vesta_factory_reset_init());

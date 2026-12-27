@@ -41,7 +41,6 @@ static char s_prov_detail[160] = "Aguardando configuracao.";
 /* Non-sensitive fields only, used to prefill form on retry without passwords */
 static char s_last_ssid[VESTA_MAX_SSID_LEN] = {0};
 static char s_last_uri[VESTA_MAX_URI_LEN] = {0};
-static char s_last_devid[VESTA_MAX_DEVICE_ID_LEN] = {0};
 static char s_last_user[VESTA_MAX_USER_LEN] = {0};
 
 static uint32_t compute_backoff_ms(uint32_t attempt)
@@ -66,6 +65,7 @@ static const char *prov_state_to_str(vesta_prov_state_t st)
         case VESTA_PROV_TIME_SYNC_FAILED: return "time_failed";
         case VESTA_PROV_TESTING_MQTT:     return "testing_mqtt";
         case VESTA_PROV_MQTT_FAILED:      return "mqtt_failed";
+        case VESTA_PROV_MQTT_AUTH_FAILED: return "mqtt_auth_failed";
         case VESTA_PROV_CONFIRMED:        return "confirmed";
         default:                          return "unknown";
     }
@@ -502,20 +502,23 @@ static esp_err_t setup_get_handler(httpd_req_t *req)
 
     char esc_ssid[96] = {0}, esc_uri[256] = {0}, esc_devid[64] = {0}, esc_user[96] = {0};
     char esc_detail[220] = {0};
+    char hw_devid[VESTA_MAX_DEVICE_ID_LEN] = {0};
+    vesta_config_get_default_device_id(hw_devid, sizeof(hw_devid));
     vesta_prov_state_t st;
 
     xSemaphoreTake(s_prov_lock, portMAX_DELAY);
     st = s_prov_state;
     html_escape(s_last_ssid, esc_ssid, sizeof(esc_ssid));
     html_escape(s_last_uri, esc_uri, sizeof(esc_uri));
-    html_escape(s_last_devid, esc_devid, sizeof(esc_devid));
+    html_escape(hw_devid, esc_devid, sizeof(esc_devid));
     html_escape(s_last_user, esc_user, sizeof(esc_user));
     html_escape(s_prov_detail, esc_detail, sizeof(esc_detail));
     xSemaphoreGive(s_prov_lock);
 
     const char *banner_style = (st == VESTA_PROV_WIFI_AUTH_FAILED ||
                                 st == VESTA_PROV_TIME_SYNC_FAILED ||
-                                st == VESTA_PROV_MQTT_FAILED)
+                                st == VESTA_PROV_MQTT_FAILED ||
+                                st == VESTA_PROV_MQTT_AUTH_FAILED)
                                    ? "background:#7f1d1d;border:1px solid #ef4444"
                                    : "background:#1e293b;border:1px solid #334155";
 
@@ -540,7 +543,7 @@ static esp_err_t setup_get_handler(httpd_req_t *req)
         "<input id='ssid' name='ssid' required maxlength='32' placeholder='Toque em uma rede acima ou digite o SSID' value='%s'></label>"
         "<label>Senha Wi-Fi<input id='wpass' name='wpass' type='password' maxlength='64' placeholder='Digite a senha da rede'></label>"
         "<label>Broker MQTT/TLS (mqtts://host:porta)<input name='uri' required placeholder='mqtts://broker.exemplo:8883' maxlength='190' value='%s'></label>"
-        "<label>Identificador da Vesta<input name='devid' maxlength='32' placeholder='opcional (padrao da unidade)' value='%s'></label>"
+        "<label>Identificador da Vesta (fixo do hardware)<input type='text' value='%s' readonly aria-readonly='true' style='opacity:.8;cursor:not-allowed'></label>"
         "<label>Usuario MQTT<input name='muser' maxlength='64' value='%s'></label>"
         "<label>Senha / Token MQTT<input name='mpass' type='password' maxlength='128'></label>"
         "<button class='primary' type='submit'>Testar e vincular</button>"
@@ -692,8 +695,13 @@ static esp_err_t setup_post_handler(httpd_req_t *req)
     mbedtls_platform_zeroize(body, (size_t)req->content_len);
     free(body);
 
-    if (form_devid[0] != '\0') {
-        strlcpy(new_cfg->device_id, form_devid, sizeof(new_cfg->device_id));
+    if (form_devid[0] != '\0' && strcmp(form_devid, new_cfg->device_id) != 0) {
+        ESP_LOGW(TAG, "Rejecting attempt to override locked hardware device_id via portal form");
+        mbedtls_platform_zeroize(new_cfg, sizeof(*new_cfg));
+        free(new_cfg);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                            "Identificador da Vesta e derivado do hardware e nao pode ser alterado");
+        return ESP_FAIL;
     }
 
     /* A01: Log measured stack high-water mark during real provisioning */
@@ -713,7 +721,6 @@ static esp_err_t setup_post_handler(httpd_req_t *req)
     xSemaphoreTake(s_prov_lock, portMAX_DELAY);
     strlcpy(s_last_ssid, new_cfg->wifi_ssid, sizeof(s_last_ssid));
     strlcpy(s_last_uri, new_cfg->mqtt_uri, sizeof(s_last_uri));
-    strlcpy(s_last_devid, new_cfg->device_id, sizeof(s_last_devid));
     strlcpy(s_last_user, new_cfg->mqtt_user, sizeof(s_last_user));
     xSemaphoreGive(s_prov_lock);
 
@@ -854,7 +861,6 @@ static esp_err_t start_softap_quick_setup(const vesta_config_t *cfg)
     if (cfg && cfg->provisioned) {
         strlcpy(s_last_ssid, cfg->wifi_ssid, sizeof(s_last_ssid));
         strlcpy(s_last_uri, cfg->mqtt_uri, sizeof(s_last_uri));
-        strlcpy(s_last_devid, cfg->device_id, sizeof(s_last_devid));
         strlcpy(s_last_user, cfg->mqtt_user, sizeof(s_last_user));
         vesta_wifi_set_prov_state(
             VESTA_PROV_IDLE,

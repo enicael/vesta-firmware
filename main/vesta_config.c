@@ -54,6 +54,24 @@ void vesta_config_get_default_device_id(char *out_buf, size_t out_len)
     snprintf(out_buf, out_len, "vesta-%02x%02x%02x", mac[3], mac[4], mac[5]);
 }
 
+bool vesta_config_is_valid_device_id(const char *device_id)
+{
+    if (!device_id || strlen(device_id) != 12) {
+        return false;
+    }
+    if (strncmp(device_id, "vesta-", 6) != 0) {
+        return false;
+    }
+    for (size_t i = 6; i < 12; i++) {
+        char c = device_id[i];
+        bool is_lower_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!is_lower_hex) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void vesta_config_get_softap_credentials(char *out_ssid, size_t ssid_len,
                                          char *out_pass, size_t pass_len)
 {
@@ -164,7 +182,12 @@ esp_err_t vesta_config_load(vesta_config_t *out_cfg)
     char stored_id[VESTA_MAX_DEVICE_ID_LEN] = {0};
     if (nvs_read_str_opt(h, "device_id", stored_id, sizeof(stored_id)) == ESP_OK &&
         stored_id[0] != '\0') {
-        strlcpy(out_cfg->device_id, stored_id, sizeof(out_cfg->device_id));
+        if (vesta_config_is_valid_device_id(stored_id)) {
+            strlcpy(out_cfg->device_id, stored_id, sizeof(out_cfg->device_id));
+        } else {
+            ESP_LOGW(TAG, "Stored device_id outside expected pattern vesta-<6 lower hex>; regenerated from hardware: %s",
+                     out_cfg->device_id);
+        }
     }
 
     nvs_read_str_opt(h, "wifi_ssid", out_cfg->wifi_ssid, sizeof(out_cfg->wifi_ssid));
@@ -196,7 +219,8 @@ esp_err_t vesta_config_load(vesta_config_t *out_cfg)
 
 esp_err_t vesta_config_save(const vesta_config_t *cfg, bool confirmed)
 {
-    if (!cfg || cfg->wifi_ssid[0] == '\0' || !vesta_config_is_valid_mqtts_uri(cfg->mqtt_uri)) {
+    if (!cfg || !vesta_config_is_valid_device_id(cfg->device_id) ||
+        cfg->wifi_ssid[0] == '\0' || !vesta_config_is_valid_mqtts_uri(cfg->mqtt_uri)) {
         return ESP_ERR_INVALID_ARG;
     }
 

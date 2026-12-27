@@ -6,6 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
 #include "cJSON.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
@@ -21,9 +24,26 @@
 
 static const char *TAG = "vesta_cmd";
 
-#define VESTA_CMD_MAX_PAYLOAD_LEN 2048
-#define VESTA_CMD_MIN_TIMEOUT_MS  100U
-#define VESTA_CMD_MAX_TIMEOUT_MS  60000U
+#define VESTA_CMD_MAX_PAYLOAD_LEN     2048
+#define VESTA_CMD_MIN_TIMEOUT_MS      100U
+#define VESTA_CMD_MAX_TIMEOUT_MS      60000U
+#define VESTA_CMD_MAX_EXPIRY_WINDOW_S 300LL
+#define VESTA_CMD_QUEUE_DEPTH         8
+#define VESTA_CMD_WORKER_STACK_SIZE   6144
+
+typedef struct {
+    char channel_vesta_id[33];
+    char *data;
+    int data_len;
+    int total_data_len;
+    int current_offset;
+    bool retain;
+    int64_t start_us;
+    vesta_cmd_publish_fn_t publish_fn;
+} vesta_cmd_job_t;
+
+static QueueHandle_t s_cmd_queue = NULL;
+static TaskHandle_t s_worker_task = NULL;
 
 const char *vesta_cmd_status_to_str(vesta_cmd_status_t status)
 {
@@ -290,30 +310,16 @@ static void execute_system_status(const vesta_cmd_envelope_t *env,
     *out_data = data;
 }
 
-void vesta_cmd_handle_message(const char *channel_vesta_id,
-                              const char *topic,
-                              int topic_len,
-                              const char *data,
-                              int data_len,
-                              int total_data_len,
-                              int current_offset,
-                              bool retain,
-                              vesta_cmd_publish_fn_t publish_fn)
+static void process_command_job(const vesta_cmd_job_t *job)
 {
-    int64_t start_us = esp_timer_get_time();
-
-    if (!channel_vesta_id || channel_vesta_id[0] == '\0') {
-        return;
-    }
-
-    /* 1. Verify topic strictly matches this unit's authenticated channel */
-    char expected_topic[96] = {0};
-    int exp_len = snprintf(expected_topic, sizeof(expected_topic), "vesta/%s/cmd",
-                           channel_vesta_id);
-    if (!topic || topic_len != exp_len || memcmp(topic, expected_topic, (size_t)exp_len) != 0) {
-        ESP_LOGW(TAG, "Ignoring message on unexpected topic");
-        return;
-    }
+    const char *channel_vesta_id = job->channel_vesta_id;
+    const char *data = job->data;
+    int data_len = job->data_len;
+    int total_data_len = job->total_data_len;
+    int current_offset = job->current_offset;
+    bool retain = job->retain;
+    int64_t start_us = job->start_us;
+    vesta_cmd_publish_fn_t publish_fn = job->publish_fn;
 
     /* 2. Contract v0.1: Commands must never be retained on the broker */
     if (retain) {
@@ -548,6 +554,17 @@ void vesta_cmd_handle_message(const char *channel_vesta_id,
         goto cleanup;
     }
 
+    if (env->expires_at > now + VESTA_CMD_MAX_EXPIRY_WINDOW_S) {
+        ESP_LOGW(TAG, "Rejecting command_id=%s: expires_at exceeds max window (%lld > %lld + %lld)",
+                 env->command_id, (long long)env->expires_at,
+                 (long long)now, (long long)VESTA_CMD_MAX_EXPIRY_WINDOW_S);
+        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                         env->command_name, env->target,
+                         VESTA_CMD_STATUS_REJECTED, "expires_at_too_far", NULL);
+        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+        goto cleanup;
+    }
+
     /* 16. Command-specific validation & Stage 2 dispatch */
     if (env->command_type != VESTA_CMD_SYSTEM_STATUS) {
         ESP_LOGW(TAG, "Rejecting allowlisted command %s (%s): not implemented in Stage 2",
@@ -629,4 +646,99 @@ void vesta_cmd_handle_message(const char *channel_vesta_id,
 cleanup:
     free(env);
     cJSON_Delete(root);
+}
+
+static void vesta_cmd_worker_task(void *arg)
+{
+    (void)arg;
+    vesta_cmd_job_t *job = NULL;
+    while (true) {
+        if (xQueueReceive(s_cmd_queue, &job, portMAX_DELAY) == pdTRUE && job != NULL) {
+            process_command_job(job);
+            free(job->data);
+            free(job);
+            job = NULL;
+        }
+    }
+}
+
+esp_err_t vesta_cmd_init(void)
+{
+    if (s_cmd_queue && s_worker_task) {
+        return ESP_OK;
+    }
+    s_cmd_queue = xQueueCreate(VESTA_CMD_QUEUE_DEPTH, sizeof(vesta_cmd_job_t *));
+    if (!s_cmd_queue) {
+        return ESP_ERR_NO_MEM;
+    }
+    BaseType_t ok = xTaskCreate(vesta_cmd_worker_task, "vesta_cmd_wk",
+                                VESTA_CMD_WORKER_STACK_SIZE, NULL, 5, &s_worker_task);
+    if (ok != pdPASS) {
+        vQueueDelete(s_cmd_queue);
+        s_cmd_queue = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+    ESP_LOGI(TAG, "Command worker initialized (queue_depth=%u, stack=%u)",
+             (unsigned)VESTA_CMD_QUEUE_DEPTH, (unsigned)VESTA_CMD_WORKER_STACK_SIZE);
+    return ESP_OK;
+}
+
+void vesta_cmd_handle_message(const char *channel_vesta_id,
+                              const char *topic,
+                              int topic_len,
+                              const char *data,
+                              int data_len,
+                              int total_data_len,
+                              int current_offset,
+                              bool retain,
+                              vesta_cmd_publish_fn_t publish_fn)
+{
+    if (!channel_vesta_id || channel_vesta_id[0] == '\0') {
+        return;
+    }
+
+    /* 1. Fast O(1) topic check in MQTT handler before allocating or enqueuing */
+    char expected_topic[96] = {0};
+    int exp_len = snprintf(expected_topic, sizeof(expected_topic), "vesta/%s/cmd",
+                           channel_vesta_id);
+    if (!topic || topic_len != exp_len || memcmp(topic, expected_topic, (size_t)exp_len) != 0) {
+        ESP_LOGW(TAG, "Ignoring message on unexpected topic");
+        return;
+    }
+
+    if (!s_cmd_queue) {
+        ESP_LOGE(TAG, "Command worker not initialized; dropping message");
+        return;
+    }
+
+    vesta_cmd_job_t *job = calloc(1, sizeof(vesta_cmd_job_t));
+    if (!job) {
+        ESP_LOGE(TAG, "Out of memory allocating command job");
+        return;
+    }
+
+    strlcpy(job->channel_vesta_id, channel_vesta_id, sizeof(job->channel_vesta_id));
+    job->data_len = data_len;
+    job->total_data_len = total_data_len;
+    job->current_offset = current_offset;
+    job->retain = retain;
+    job->start_us = esp_timer_get_time();
+    job->publish_fn = publish_fn;
+
+    if (data && data_len > 0 && data_len <= VESTA_CMD_MAX_PAYLOAD_LEN &&
+        total_data_len == data_len && current_offset == 0) {
+        job->data = malloc((size_t)data_len);
+        if (!job->data) {
+            ESP_LOGE(TAG, "Out of memory copying command payload");
+            free(job);
+            return;
+        }
+        memcpy(job->data, data, (size_t)data_len);
+    }
+
+    if (xQueueSend(s_cmd_queue, &job, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "Command worker queue full; dropping incoming message");
+        free(job->data);
+        free(job);
+    }
 }

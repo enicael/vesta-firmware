@@ -2,6 +2,8 @@
 
 #include <stdio.h>
 #include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "esp_crt_bundle.h"
 #include "esp_log.h"
 #include "esp_random.h"
@@ -15,10 +17,13 @@ static const char *TAG = "vesta_mqtt";
 
 static esp_mqtt_client_handle_t s_client = NULL;
 static esp_timer_handle_t s_reconnect_timer = NULL;
+static SemaphoreHandle_t s_client_lock = NULL;
 static vesta_mqtt_state_cb_t s_state_cb = NULL;
 static bool s_started = false;
 static bool s_net_ready = false;
-static bool s_mqtt_connected = false;
+static volatile bool s_mqtt_connected = false;
+static volatile bool s_cmd_subscribed = false;
+static int s_cmd_sub_msg_id = -1;
 static uint32_t s_retry_count = 0;
 
 static char s_device_id[VESTA_MAX_DEVICE_ID_LEN];
@@ -58,10 +63,22 @@ static void mqtt_reconnect_timer_cb(void *arg)
 
 esp_err_t vesta_mqtt_publish_resp(const char *json_payload)
 {
-    if (!s_client || !s_mqtt_connected || !json_payload) {
+    if (!json_payload) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_client_lock) {
+        xSemaphoreTake(s_client_lock, portMAX_DELAY);
+    }
+    if (!s_client || !s_mqtt_connected) {
+        if (s_client_lock) {
+            xSemaphoreGive(s_client_lock);
+        }
         return ESP_ERR_INVALID_STATE;
     }
     int msg_id = esp_mqtt_client_publish(s_client, s_topic_resp, json_payload, 0, 1, 0);
+    if (s_client_lock) {
+        xSemaphoreGive(s_client_lock);
+    }
     return (msg_id >= 0) ? ESP_OK : ESP_FAIL;
 }
 
@@ -83,22 +100,59 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
     switch ((esp_mqtt_event_id_t)event_id) {
         case MQTT_EVENT_CONNECTED:
             s_mqtt_connected = true;
+            s_cmd_subscribed = false;
             s_retry_count = 0;
             if (s_reconnect_timer) {
                 esp_timer_stop(s_reconnect_timer);
             }
-            ESP_LOGI(TAG, "MQTT/TLS connected; subscribing to %s (QoS 1)", s_topic_cmd);
-            esp_mqtt_client_subscribe(s_client, s_topic_cmd, 1);
-            esp_mqtt_client_publish(s_client, s_topic_avail,
-                                    "{\"online\":true}", 0, 1, 1);
-            vesta_led_set_base_state(VESTA_LED_CONNECTED);
-            if (s_state_cb) {
-                s_state_cb(VESTA_MQTT_STATE_CONNECTED);
+            s_cmd_sub_msg_id = esp_mqtt_client_subscribe(s_client, s_topic_cmd, 1);
+            if (s_cmd_sub_msg_id < 0) {
+                ESP_LOGE(TAG, "MQTT/TLS connected, but failed to send SUBSCRIBE for %s",
+                         s_topic_cmd);
+                vesta_led_set_base_state(VESTA_LED_OFFLINE_OR_SETUP);
+                vesta_led_pulse_state(VESTA_LED_ERROR, 2000);
+                if (s_state_cb) {
+                    s_state_cb(VESTA_MQTT_STATE_AUTH_ERROR);
+                }
+            } else {
+                ESP_LOGI(TAG, "MQTT/TLS connected; awaiting SUBACK for %s (QoS 1, msg_id=%d)",
+                         s_topic_cmd, s_cmd_sub_msg_id);
+            }
+            break;
+
+        case MQTT_EVENT_SUBSCRIBED:
+            if (s_cmd_sub_msg_id >= 0 && event->msg_id == s_cmd_sub_msg_id) {
+                bool has_rc = (event->data != NULL && event->data_len >= 1);
+                uint8_t granted_qos = has_rc ? (uint8_t)event->data[0] : 0x80;
+                bool sub_err = (event->error_handle &&
+                                event->error_handle->error_type == MQTT_ERROR_TYPE_SUBSCRIBE_FAILED);
+                if (has_rc && !sub_err && granted_qos <= 2) {
+                    s_cmd_subscribed = true;
+                    ESP_LOGI(TAG, "SUBACK accepted for %s (msg_id=%d, granted_qos=%u)",
+                             s_topic_cmd, event->msg_id, (unsigned)granted_qos);
+                    esp_mqtt_client_publish(s_client, s_topic_avail,
+                                            "{\"online\":true}", 0, 1, 1);
+                    vesta_led_set_base_state(VESTA_LED_CONNECTED);
+                    if (s_state_cb) {
+                        s_state_cb(VESTA_MQTT_STATE_CONNECTED);
+                    }
+                } else {
+                    s_cmd_subscribed = false;
+                    ESP_LOGE(TAG, "SUBACK refused for %s (msg_id=%d, rc=0x%02x) - MQTT/ACL authorization error",
+                             s_topic_cmd, event->msg_id, (unsigned)granted_qos);
+                    vesta_led_set_base_state(VESTA_LED_OFFLINE_OR_SETUP);
+                    vesta_led_pulse_state(VESTA_LED_ERROR, 2500);
+                    if (s_state_cb) {
+                        s_state_cb(VESTA_MQTT_STATE_AUTH_ERROR);
+                    }
+                }
             }
             break;
 
         case MQTT_EVENT_DISCONNECTED:
             s_mqtt_connected = false;
+            s_cmd_subscribed = false;
+            s_cmd_sub_msg_id = -1;
             vesta_led_set_base_state(VESTA_LED_OFFLINE_OR_SETUP);
             if (s_state_cb) {
                 s_state_cb(VESTA_MQTT_STATE_DISCONNECTED);
@@ -145,6 +199,9 @@ void vesta_mqtt_stop(void)
     if (s_reconnect_timer) {
         esp_timer_stop(s_reconnect_timer);
     }
+    if (s_client_lock) {
+        xSemaphoreTake(s_client_lock, portMAX_DELAY);
+    }
     if (s_client) {
         if (s_started) {
             esp_mqtt_client_stop(s_client);
@@ -154,7 +211,12 @@ void vesta_mqtt_stop(void)
     }
     s_started = false;
     s_mqtt_connected = false;
+    s_cmd_subscribed = false;
+    s_cmd_sub_msg_id = -1;
     s_retry_count = 0;
+    if (s_client_lock) {
+        xSemaphoreGive(s_client_lock);
+    }
 }
 
 esp_err_t vesta_mqtt_configure(const vesta_config_t *cfg, vesta_mqtt_state_cb_t cb)
@@ -162,6 +224,13 @@ esp_err_t vesta_mqtt_configure(const vesta_config_t *cfg, vesta_mqtt_state_cb_t 
     if (!cfg || !vesta_config_is_valid_mqtts_uri(cfg->mqtt_uri)) {
         ESP_LOGW(TAG, "MQTT/TLS not configured: invalid or missing mqtts:// URI");
         return ESP_ERR_INVALID_ARG;
+    }
+
+    if (!s_client_lock) {
+        s_client_lock = xSemaphoreCreateMutex();
+        if (!s_client_lock) {
+            return ESP_ERR_NO_MEM;
+        }
     }
 
     vesta_mqtt_stop();
@@ -260,6 +329,8 @@ void vesta_mqtt_on_network_ready(bool ready)
         }
     } else {
         s_mqtt_connected = false;
+        s_cmd_subscribed = false;
+        s_cmd_sub_msg_id = -1;
         if (s_reconnect_timer) {
             esp_timer_stop(s_reconnect_timer);
         }
@@ -268,5 +339,5 @@ void vesta_mqtt_on_network_ready(bool ready)
 
 bool vesta_mqtt_is_connected(void)
 {
-    return s_mqtt_connected;
+    return s_mqtt_connected && s_cmd_subscribed;
 }

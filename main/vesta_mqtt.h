@@ -12,6 +12,7 @@ typedef enum {
     VESTA_MQTT_STATE_DISCONNECTED = 0,
     VESTA_MQTT_STATE_CONNECTED,
     VESTA_MQTT_STATE_ERROR,
+    VESTA_MQTT_STATE_AUTH_ERROR,
 } vesta_mqtt_state_t;
 
 typedef void (*vesta_mqtt_state_cb_t)(vesta_mqtt_state_t state);

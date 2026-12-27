@@ -52,8 +52,14 @@ typedef esp_err_t (*vesta_cmd_publish_fn_t)(const char *json_payload);
 const char *vesta_cmd_status_to_str(vesta_cmd_status_t status);
 
 /**
- * Validates, deduplicates, checks absolute expiration, and dispatches an incoming
- * MQTT command payload bound to the authenticated channel identity (channel_vesta_id).
+ * Initializes the asynchronous command worker queue and task so MQTT_EVENT_DATA
+ * never executes command parsing/persistence/operations inline.
+ */
+esp_err_t vesta_cmd_init(void);
+
+/**
+ * Enqueues an incoming MQTT command payload bound to the authenticated channel
+ * identity (channel_vesta_id) for asynchronous validation and execution.
  */
 void vesta_cmd_handle_message(const char *channel_vesta_id,
                               const char *topic,
