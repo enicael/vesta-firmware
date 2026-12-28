@@ -1,0 +1,765 @@
+#include "vesta_cast.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include "cJSON.h"
+#include "esp_log.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "mbedtls/ssl.h"
+
+static const char *TAG = "vesta_cast";
+
+#define CAST_PORT                 8009
+#define CAST_CONNECT_TIMEOUT_MS   1200
+#define CAST_IO_STEP_TIMEOUT_MS   500
+#define CAST_MAX_FRAME_BYTES      6144
+#define CAST_DEFAULT_RECEIVER_ID  "CC1AD845"
+#define CAST_BACKDROP_APP_ID      "E8C28D3C"
+
+#define NS_CONNECTION             "urn:x-cast:com.google.cast.tp.connection"
+#define NS_HEARTBEAT              "urn:x-cast:com.google.cast.tp.heartbeat"
+#define NS_RECEIVER               "urn:x-cast:com.google.cast.receiver"
+#define NS_MEDIA                  "urn:x-cast:com.google.cast.media"
+
+/*
+ * Fixed allowlist catalog of Chromecast demo media stored in flash (.rodata).
+ * Zero arbitrary URLs, zero user string interpolation.
+ */
+typedef struct {
+    vesta_cast_media_t media;
+    const char *id;
+    const char *title;
+    const char *content_url;
+    const char *content_type;
+} vesta_cast_media_spec_t;
+
+static const vesta_cast_media_spec_t s_cast_catalog[] = {
+    {
+        .media = VESTA_CAST_MEDIA_DEMO_VIDEO,
+        .id = "demo-video",
+        .title = "Big Buck Bunny (Vesta Demo)",
+        .content_url = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+        .content_type = "video/mp4",
+    },
+    {
+        .media = VESTA_CAST_MEDIA_DEMO_SHORT,
+        .id = "demo-short",
+        .title = "For Bigger Blazes (Vesta Demo)",
+        .content_url = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4",
+        .content_type = "video/mp4",
+    },
+    {
+        .media = VESTA_CAST_MEDIA_DEMO_AUDIO,
+        .id = "demo-audio",
+        .title = "Som Demo (Vesta)",
+        .content_url = "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3",
+        .content_type = "audio/mpeg",
+    },
+};
+
+static const vesta_cast_media_spec_t *get_media_spec(vesta_cast_media_t media)
+{
+    for (size_t i = 0; i < sizeof(s_cast_catalog) / sizeof(s_cast_catalog[0]); i++) {
+        if (s_cast_catalog[i].media == media) {
+            return &s_cast_catalog[i];
+        }
+    }
+    return &s_cast_catalog[0];
+}
+
+const char *vesta_cast_action_to_str(vesta_cast_action_t action)
+{
+    return (action == VESTA_CAST_ACTION_STOP) ? "stop" : "play";
+}
+
+bool vesta_cast_parse_action(const char *str, vesta_cast_action_t *out_action)
+{
+    if (!str || !out_action) {
+        return false;
+    }
+    if (strcasecmp(str, "play") == 0 || strcasecmp(str, "tocar") == 0) {
+        *out_action = VESTA_CAST_ACTION_PLAY;
+        return true;
+    }
+    if (strcasecmp(str, "stop") == 0 || strcasecmp(str, "parar") == 0) {
+        *out_action = VESTA_CAST_ACTION_STOP;
+        return true;
+    }
+    return false;
+}
+
+const char *vesta_cast_media_to_id(vesta_cast_media_t media)
+{
+    return get_media_spec(media)->id;
+}
+
+const char *vesta_cast_media_to_title(vesta_cast_media_t media)
+{
+    return get_media_spec(media)->title;
+}
+
+bool vesta_cast_parse_media(const char *str, vesta_cast_media_t *out_media)
+{
+    if (!str || !out_media) {
+        return false;
+    }
+    if (strcasecmp(str, "demo-video") == 0 ||
+        strcasecmp(str, "demo") == 0 ||
+        strcasecmp(str, "video") == 0 ||
+        strcasecmp(str, "bunny") == 0 ||
+        strcasecmp(str, "big-buck-bunny") == 0 ||
+        strcasecmp(str, "teste") == 0) {
+        *out_media = VESTA_CAST_MEDIA_DEMO_VIDEO;
+        return true;
+    }
+    if (strcasecmp(str, "demo-short") == 0 ||
+        strcasecmp(str, "short") == 0 ||
+        strcasecmp(str, "curto") == 0) {
+        *out_media = VESTA_CAST_MEDIA_DEMO_SHORT;
+        return true;
+    }
+    if (strcasecmp(str, "demo-audio") == 0 ||
+        strcasecmp(str, "audio") == 0 ||
+        strcasecmp(str, "musica") == 0 ||
+        strcasecmp(str, "som") == 0) {
+        *out_media = VESTA_CAST_MEDIA_DEMO_AUDIO;
+        return true;
+    }
+    return false;
+}
+
+/* ---- Bounded TLS Transport over BSD Socket (LAN Chromecast port 8009) ---- */
+
+typedef struct {
+    int sock;
+    int64_t deadline_us;
+} cast_io_ctx_t;
+
+static int64_t rem_ms(int64_t deadline_us)
+{
+    int64_t d = deadline_us - esp_timer_get_time();
+    return (d > 0) ? (d / 1000LL) : 0;
+}
+
+static int cast_rng_cb(void *ctx, unsigned char *buf, size_t len)
+{
+    (void)ctx;
+    esp_fill_random(buf, len);
+    return 0;
+}
+
+static int cast_bio_send(void *ctx, const unsigned char *buf, size_t len)
+{
+    cast_io_ctx_t *io = (cast_io_ctx_t *)ctx;
+    int64_t r = rem_ms(io->deadline_us);
+    if (r <= 0) {
+        return MBEDTLS_ERR_SSL_TIMEOUT;
+    }
+    int step = (r < CAST_IO_STEP_TIMEOUT_MS) ? (int)r : CAST_IO_STEP_TIMEOUT_MS;
+    fd_set wfds;
+    FD_ZERO(&wfds);
+    FD_SET(io->sock, &wfds);
+    struct timeval tv = { .tv_sec = step / 1000, .tv_usec = (step % 1000) * 1000 };
+    int ready = select(io->sock + 1, NULL, &wfds, NULL, &tv);
+    if (ready == 0) {
+        return (rem_ms(io->deadline_us) > 0) ? MBEDTLS_ERR_SSL_WANT_WRITE : MBEDTLS_ERR_SSL_TIMEOUT;
+    }
+    if (ready < 0) return -1;
+    ssize_t n = send(io->sock, buf, len, 0);
+    return (n > 0) ? (int)n : -1;
+}
+
+static int cast_bio_recv(void *ctx, unsigned char *buf, size_t len)
+{
+    cast_io_ctx_t *io = (cast_io_ctx_t *)ctx;
+    int64_t r = rem_ms(io->deadline_us);
+    if (r <= 0) {
+        return MBEDTLS_ERR_SSL_TIMEOUT;
+    }
+    int step = (r < CAST_IO_STEP_TIMEOUT_MS) ? (int)r : CAST_IO_STEP_TIMEOUT_MS;
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(io->sock, &rfds);
+    struct timeval tv = { .tv_sec = step / 1000, .tv_usec = (step % 1000) * 1000 };
+    int ready = select(io->sock + 1, &rfds, NULL, NULL, &tv);
+    if (ready == 0) {
+        return (rem_ms(io->deadline_us) > 0) ? MBEDTLS_ERR_SSL_WANT_READ : MBEDTLS_ERR_SSL_TIMEOUT;
+    }
+    if (ready < 0) return -1;
+    ssize_t n = recv(io->sock, buf, len, 0);
+    if (n == 0) return MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY;
+    return (n > 0) ? (int)n : -1;
+}
+
+static int tcp_connect_cast(uint32_t ipv4_net, int64_t deadline_us)
+{
+    int64_t r = rem_ms(deadline_us);
+    if (r <= 50) return -1;
+    int timeout_ms = (r < CAST_CONNECT_TIMEOUT_MS) ? (int)r : CAST_CONNECT_TIMEOUT_MS;
+
+    int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock < 0) return -1;
+
+    int flags = fcntl(sock, F_GETFL, 0);
+    fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+
+    struct sockaddr_in dst = {0};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(CAST_PORT);
+    dst.sin_addr.s_addr = ipv4_net;
+
+    int rc = connect(sock, (struct sockaddr *)&dst, sizeof(dst));
+    if (rc < 0 && errno != EINPROGRESS) {
+        close(sock);
+        return -1;
+    }
+    if (rc != 0) {
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(sock, &wfds);
+        struct timeval tv = { .tv_sec = timeout_ms / 1000, .tv_usec = (timeout_ms % 1000) * 1000 };
+        if (select(sock + 1, NULL, &wfds, NULL, &tv) <= 0) {
+            close(sock);
+            return -1;
+        }
+        int so_err = 0;
+        socklen_t len = sizeof(so_err);
+        if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &len) != 0 || so_err != 0) {
+            close(sock);
+            return -1;
+        }
+    }
+    fcntl(sock, F_SETFL, flags);
+    return sock;
+}
+
+static bool tls_write_exact(mbedtls_ssl_context *ssl, const uint8_t *buf, size_t len)
+{
+    size_t sent = 0;
+    while (sent < len) {
+        int rc = mbedtls_ssl_write(ssl, buf + sent, len - sent);
+        if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            continue;
+        }
+        if (rc <= 0) {
+            return false;
+        }
+        sent += (size_t)rc;
+    }
+    return true;
+}
+
+static bool tls_read_exact(mbedtls_ssl_context *ssl, uint8_t *buf, size_t len)
+{
+    size_t got = 0;
+    while (got < len) {
+        int rc = mbedtls_ssl_read(ssl, buf + got, len - got);
+        if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            continue;
+        }
+        if (rc <= 0) {
+            return false;
+        }
+        got += (size_t)rc;
+    }
+    return true;
+}
+
+/* ---- Minimal Protobuf Encoder/Decoder for CastMessage (Cast v2) ---- */
+
+static size_t pb_write_varint(uint8_t *out, size_t cap, uint64_t val)
+{
+    size_t n = 0;
+    do {
+        if (n >= cap) return 0;
+        uint8_t b = (uint8_t)(val & 0x7FU);
+        val >>= 7;
+        if (val != 0) b |= 0x80U;
+        out[n++] = b;
+    } while (val != 0);
+    return n;
+}
+
+static size_t pb_write_string_field(uint8_t *out, size_t cap, uint32_t field_num, const char *s)
+{
+    size_t slen = strlen(s);
+    uint8_t hdr[16];
+    size_t hlen = 0;
+    hlen += pb_write_varint(hdr + hlen, sizeof(hdr) - hlen, ((uint64_t)field_num << 3) | 2U);
+    hlen += pb_write_varint(hdr + hlen, sizeof(hdr) - hlen, (uint64_t)slen);
+    if (hlen + slen > cap) return 0;
+    memcpy(out, hdr, hlen);
+    memcpy(out + hlen, s, slen);
+    return hlen + slen;
+}
+
+static bool pb_read_varint(const uint8_t *buf, size_t len, size_t *pos, uint64_t *out_val)
+{
+    uint64_t val = 0;
+    int shift = 0;
+    while (*pos < len && shift < 64) {
+        uint8_t b = buf[(*pos)++];
+        val |= (uint64_t)(b & 0x7FU) << shift;
+        if ((b & 0x80U) == 0) {
+            *out_val = val;
+            return true;
+        }
+        shift += 7;
+    }
+    return false;
+}
+
+static bool cast_send_json(mbedtls_ssl_context *ssl,
+                           const char *dest_id,
+                           const char *ns,
+                           const char *json_payload)
+{
+    uint8_t *frame = malloc(4 + CAST_MAX_FRAME_BYTES);
+    if (!frame) return false;
+
+    size_t pos = 4;
+    size_t cap = CAST_MAX_FRAME_BYTES;
+
+    /* Field 1: protocol_version = 0 (CASTV2_1_0) */
+    size_t n = pb_write_varint(frame + pos, cap - (pos - 4), (1U << 3) | 0U);
+    pos += n;
+    n = pb_write_varint(frame + pos, cap - (pos - 4), 0U);
+    pos += n;
+
+    /* Field 2: source_id */
+    n = pb_write_string_field(frame + pos, cap - (pos - 4), 2, "sender-0");
+    if (n == 0) { free(frame); return false; }
+    pos += n;
+
+    /* Field 3: destination_id */
+    n = pb_write_string_field(frame + pos, cap - (pos - 4), 3, dest_id);
+    if (n == 0) { free(frame); return false; }
+    pos += n;
+
+    /* Field 4: namespace */
+    n = pb_write_string_field(frame + pos, cap - (pos - 4), 4, ns);
+    if (n == 0) { free(frame); return false; }
+    pos += n;
+
+    /* Field 5: payload_type = 0 (STRING) */
+    n = pb_write_varint(frame + pos, cap - (pos - 4), (5U << 3) | 0U);
+    pos += n;
+    n = pb_write_varint(frame + pos, cap - (pos - 4), 0U);
+    pos += n;
+
+    /* Field 6: payload_utf8 */
+    n = pb_write_string_field(frame + pos, cap - (pos - 4), 6, json_payload);
+    if (n == 0) { free(frame); return false; }
+    pos += n;
+
+    uint32_t body_len = (uint32_t)(pos - 4);
+    frame[0] = (uint8_t)((body_len >> 24) & 0xFFU);
+    frame[1] = (uint8_t)((body_len >> 16) & 0xFFU);
+    frame[2] = (uint8_t)((body_len >> 8) & 0xFFU);
+    frame[3] = (uint8_t)(body_len & 0xFFU);
+
+    bool ok = tls_write_exact(ssl, frame, pos);
+    free(frame);
+    return ok;
+}
+
+typedef struct {
+    char ns[64];
+    char payload[CAST_MAX_FRAME_BYTES];
+} cast_rx_msg_t;
+
+static bool cast_recv_msg(mbedtls_ssl_context *ssl, cast_rx_msg_t *out_msg)
+{
+    memset(out_msg, 0, sizeof(*out_msg));
+    uint8_t len_hdr[4];
+    if (!tls_read_exact(ssl, len_hdr, 4)) {
+        return false;
+    }
+    uint32_t frame_len = ((uint32_t)len_hdr[0] << 24) |
+                         ((uint32_t)len_hdr[1] << 16) |
+                         ((uint32_t)len_hdr[2] << 8) |
+                         (uint32_t)len_hdr[3];
+    if (frame_len == 0) {
+        return false;
+    }
+
+    if (frame_len > CAST_MAX_FRAME_BYTES) {
+        /* Drain oversized message safely */
+        uint8_t drain[128];
+        uint32_t left = frame_len;
+        while (left > 0) {
+            size_t chunk = (left > sizeof(drain)) ? sizeof(drain) : left;
+            if (!tls_read_exact(ssl, drain, chunk)) return false;
+            left -= (uint32_t)chunk;
+        }
+        return true;
+    }
+
+    uint8_t *buf = malloc(frame_len);
+    if (!buf) return false;
+    if (!tls_read_exact(ssl, buf, frame_len)) {
+        free(buf);
+        return false;
+    }
+
+    size_t pos = 0;
+    while (pos < frame_len) {
+        uint64_t tag = 0;
+        if (!pb_read_varint(buf, frame_len, &pos, &tag)) break;
+        uint32_t fnum = (uint32_t)(tag >> 3);
+        uint32_t wtype = (uint32_t)(tag & 0x7U);
+
+        if (wtype == 0) {
+            uint64_t dummy = 0;
+            if (!pb_read_varint(buf, frame_len, &pos, &dummy)) break;
+        } else if (wtype == 2) {
+            uint64_t slen = 0;
+            if (!pb_read_varint(buf, frame_len, &pos, &slen) || pos + slen > frame_len) break;
+            if (fnum == 4 && slen < sizeof(out_msg->ns)) {
+                memcpy(out_msg->ns, buf + pos, (size_t)slen);
+                out_msg->ns[slen] = '\0';
+            } else if (fnum == 6 && slen < sizeof(out_msg->payload)) {
+                memcpy(out_msg->payload, buf + pos, (size_t)slen);
+                out_msg->payload[slen] = '\0';
+            }
+            pos += (size_t)slen;
+        } else {
+            break;
+        }
+    }
+
+    free(buf);
+    return true;
+}
+
+typedef struct {
+    bool has_app;
+    bool is_backdrop;
+    char app_id[32];
+    char session_id[64];
+    char transport_id[64];
+} receiver_app_info_t;
+
+static bool parse_receiver_status(const char *json, receiver_app_info_t *out_info)
+{
+    memset(out_info, 0, sizeof(*out_info));
+    cJSON *root = cJSON_Parse(json);
+    if (!root) return false;
+
+    const cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
+    if (!cJSON_IsString(type) || strcmp(type->valuestring, "RECEIVER_STATUS") != 0) {
+        cJSON_Delete(root);
+        return false;
+    }
+
+    const cJSON *status = cJSON_GetObjectItemCaseSensitive(root, "status");
+    const cJSON *apps = cJSON_GetObjectItemCaseSensitive(status, "applications");
+    if (cJSON_IsArray(apps) && cJSON_GetArraySize(apps) > 0) {
+        const cJSON *app0 = cJSON_GetArrayItem(apps, 0);
+        const cJSON *j_aid = cJSON_GetObjectItemCaseSensitive(app0, "appId");
+        const cJSON *j_sid = cJSON_GetObjectItemCaseSensitive(app0, "sessionId");
+        const cJSON *j_tid = cJSON_GetObjectItemCaseSensitive(app0, "transportId");
+        out_info->has_app = true;
+        if (cJSON_IsString(j_aid)) {
+            strlcpy(out_info->app_id, j_aid->valuestring, sizeof(out_info->app_id));
+            if (strcmp(out_info->app_id, CAST_BACKDROP_APP_ID) == 0) {
+                out_info->is_backdrop = true;
+            }
+        }
+        if (cJSON_IsString(j_sid)) {
+            strlcpy(out_info->session_id, j_sid->valuestring, sizeof(out_info->session_id));
+        }
+        if (cJSON_IsString(j_tid)) {
+            strlcpy(out_info->transport_id, j_tid->valuestring, sizeof(out_info->transport_id));
+        }
+    }
+
+    cJSON_Delete(root);
+    return true;
+}
+
+static bool parse_media_player_state(const char *json, char *out_state, size_t out_len)
+{
+    cJSON *root = cJSON_Parse(json);
+    if (!root) return false;
+
+    const cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
+    if (!cJSON_IsString(type) || strcmp(type->valuestring, "MEDIA_STATUS") != 0) {
+        cJSON_Delete(root);
+        return false;
+    }
+
+    bool found = false;
+    const cJSON *status = cJSON_GetObjectItemCaseSensitive(root, "status");
+    if (cJSON_IsArray(status) && cJSON_GetArraySize(status) > 0) {
+        const cJSON *st0 = cJSON_GetArrayItem(status, 0);
+        const cJSON *ps = cJSON_GetObjectItemCaseSensitive(st0, "playerState");
+        if (cJSON_IsString(ps)) {
+            strlcpy(out_state, ps->valuestring, out_len);
+            found = true;
+        }
+    }
+
+    cJSON_Delete(root);
+    return found;
+}
+
+static void handle_heartbeat_if_ping(mbedtls_ssl_context *ssl, const cast_rx_msg_t *msg)
+{
+    if (strcmp(msg->ns, NS_HEARTBEAT) == 0 && strstr(msg->payload, "\"PING\"") != NULL) {
+        cast_send_json(ssl, "receiver-0", NS_HEARTBEAT, "{\"type\":\"PONG\"}");
+    }
+}
+
+void vesta_cast_execute(uint32_t target_ipv4_net,
+                        vesta_cast_action_t action,
+                        vesta_cast_media_t media,
+                        int64_t deadline_us,
+                        vesta_cast_exec_report_t *out_report)
+{
+    if (!out_report) return;
+    memset(out_report, 0, sizeof(*out_report));
+    out_report->result = VESTA_CAST_RES_ERROR;
+    strlcpy(out_report->initial_state, "unknown", sizeof(out_report->initial_state));
+    strlcpy(out_report->final_state, "unknown", sizeof(out_report->final_state));
+
+    if (target_ipv4_net == 0) {
+        out_report->result = VESTA_CAST_RES_UNREACHABLE;
+        return;
+    }
+
+    int sock = tcp_connect_cast(target_ipv4_net, deadline_us);
+    if (sock < 0) {
+        ESP_LOGW(TAG, "Chromecast Cast v2 port unreachable");
+        out_report->result = (rem_ms(deadline_us) <= 0) ? VESTA_CAST_RES_TIMEOUT
+                                                        : VESTA_CAST_RES_UNREACHABLE;
+        return;
+    }
+
+    mbedtls_ssl_context *ssl = calloc(1, sizeof(mbedtls_ssl_context));
+    mbedtls_ssl_config *conf = calloc(1, sizeof(mbedtls_ssl_config));
+    cast_rx_msg_t *rx = calloc(1, sizeof(cast_rx_msg_t));
+    if (!ssl || !conf || !rx) {
+        free(ssl);
+        free(conf);
+        free(rx);
+        close(sock);
+        return;
+    }
+
+    mbedtls_ssl_init(ssl);
+    mbedtls_ssl_config_init(conf);
+
+    cast_io_ctx_t io_ctx = { .sock = sock, .deadline_us = deadline_us };
+    int tls_rc = mbedtls_ssl_config_defaults(conf, MBEDTLS_SSL_IS_CLIENT,
+                                             MBEDTLS_SSL_TRANSPORT_STREAM,
+                                             MBEDTLS_SSL_PRESET_DEFAULT);
+    if (tls_rc != 0) {
+        goto cleanup;
+    }
+    /* Local LAN Chromecast uses device-ephemeral self-signed cert on port 8009 */
+    mbedtls_ssl_conf_authmode(conf, MBEDTLS_SSL_VERIFY_NONE);
+    mbedtls_ssl_conf_rng(conf, cast_rng_cb, NULL);
+
+    if (mbedtls_ssl_setup(ssl, conf) != 0) {
+        goto cleanup;
+    }
+    mbedtls_ssl_set_bio(ssl, &io_ctx, cast_bio_send, cast_bio_recv, NULL);
+
+    while ((tls_rc = mbedtls_ssl_handshake(ssl)) != 0) {
+        if (tls_rc != MBEDTLS_ERR_SSL_WANT_READ && tls_rc != MBEDTLS_ERR_SSL_WANT_WRITE) {
+            ESP_LOGW(TAG, "Chromecast local TLS handshake failed (rc=-0x%x)", (unsigned)(-tls_rc));
+            out_report->result = (rem_ms(deadline_us) <= 0) ? VESTA_CAST_RES_TIMEOUT
+                                                            : VESTA_CAST_RES_ERROR;
+            goto cleanup;
+        }
+    }
+
+    /* 1. Connect virtual channel to receiver-0 */
+    if (!cast_send_json(ssl, "receiver-0", NS_CONNECTION, "{\"type\":\"CONNECT\"}")) {
+        goto cleanup;
+    }
+
+    /* 2. State-first: query RECEIVER_STATUS before acting */
+    if (!cast_send_json(ssl, "receiver-0", NS_RECEIVER, "{\"type\":\"GET_STATUS\",\"requestId\":1}")) {
+        goto cleanup;
+    }
+
+    receiver_app_info_t rinfo = {0};
+    bool got_status = false;
+    for (int i = 0; i < 8 && rem_ms(deadline_us) > 200; i++) {
+        if (!cast_recv_msg(ssl, rx)) break;
+        handle_heartbeat_if_ping(ssl, rx);
+        if (strcmp(rx->ns, NS_RECEIVER) == 0 && parse_receiver_status(rx->payload, &rinfo)) {
+            got_status = true;
+            break;
+        }
+    }
+
+    if (!got_status) {
+        out_report->result = (rem_ms(deadline_us) <= 0) ? VESTA_CAST_RES_TIMEOUT
+                                                        : VESTA_CAST_RES_UNVERIFIED;
+        goto cleanup;
+    }
+
+    bool active_session = rinfo.has_app && !rinfo.is_backdrop && rinfo.session_id[0] != '\0';
+    strlcpy(out_report->initial_state, active_session ? "playing_app" : "idle",
+            sizeof(out_report->initial_state));
+    ESP_LOGI(TAG, "Chromecast pre-check: initial_state=%s action=%s",
+             out_report->initial_state, vesta_cast_action_to_str(action));
+
+    /* 3A. STOP action */
+    if (action == VESTA_CAST_ACTION_STOP) {
+        if (!active_session) {
+            strlcpy(out_report->final_state, "stopped", sizeof(out_report->final_state));
+            out_report->state_confirmed = true;
+            out_report->result = VESTA_CAST_RES_CONFIRMED;
+            ESP_LOGI(TAG, "Chromecast already idle; stop confirmed");
+            goto cleanup;
+        }
+
+        char stop_json[160];
+        snprintf(stop_json, sizeof(stop_json),
+                 "{\"type\":\"STOP\",\"sessionId\":\"%s\",\"requestId\":2}",
+                 rinfo.session_id);
+        if (!cast_send_json(ssl, "receiver-0", NS_RECEIVER, stop_json)) {
+            goto cleanup;
+        }
+
+        bool stop_confirmed = false;
+        for (int i = 0; i < 10 && rem_ms(deadline_us) > 200; i++) {
+            if (!cast_recv_msg(ssl, rx)) break;
+            handle_heartbeat_if_ping(ssl, rx);
+            if (strcmp(rx->ns, NS_RECEIVER) == 0) {
+                receiver_app_info_t after = {0};
+                if (parse_receiver_status(rx->payload, &after)) {
+                    if (!after.has_app || after.is_backdrop ||
+                        strcmp(after.session_id, rinfo.session_id) != 0) {
+                        stop_confirmed = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (stop_confirmed) {
+            strlcpy(out_report->final_state, "stopped", sizeof(out_report->final_state));
+            out_report->state_confirmed = true;
+            out_report->result = VESTA_CAST_RES_CONFIRMED;
+            ESP_LOGI(TAG, "Chromecast stop confirmed by receiver status");
+        } else {
+            strlcpy(out_report->final_state, "unknown", sizeof(out_report->final_state));
+            out_report->result = (rem_ms(deadline_us) <= 0) ? VESTA_CAST_RES_TIMEOUT
+                                                            : VESTA_CAST_RES_UNVERIFIED;
+        }
+        goto cleanup;
+    }
+
+    /* 3B. PLAY action from fixed flash catalog */
+    const vesta_cast_media_spec_t *spec = get_media_spec(media);
+    char transport_id[64] = {0};
+
+    if (active_session && strcmp(rinfo.app_id, CAST_DEFAULT_RECEIVER_ID) == 0 &&
+        rinfo.transport_id[0] != '\0') {
+        strlcpy(transport_id, rinfo.transport_id, sizeof(transport_id));
+    } else {
+        static const char LAUNCH_JSON[] =
+            "{\"type\":\"LAUNCH\",\"appId\":\"" CAST_DEFAULT_RECEIVER_ID "\",\"requestId\":2}";
+        if (!cast_send_json(ssl, "receiver-0", NS_RECEIVER, LAUNCH_JSON)) {
+            goto cleanup;
+        }
+
+        for (int i = 0; i < 12 && rem_ms(deadline_us) > 300; i++) {
+            if (!cast_recv_msg(ssl, rx)) break;
+            handle_heartbeat_if_ping(ssl, rx);
+            if (strcmp(rx->ns, NS_RECEIVER) == 0) {
+                receiver_app_info_t launched = {0};
+                if (parse_receiver_status(rx->payload, &launched) &&
+                    launched.has_app &&
+                    strcmp(launched.app_id, CAST_DEFAULT_RECEIVER_ID) == 0 &&
+                    launched.transport_id[0] != '\0') {
+                    strlcpy(transport_id, launched.transport_id, sizeof(transport_id));
+                    break;
+                }
+            }
+        }
+    }
+
+    if (transport_id[0] == '\0') {
+        ESP_LOGW(TAG, "Chromecast Default Media Receiver did not report transportId");
+        out_report->result = (rem_ms(deadline_us) <= 0) ? VESTA_CAST_RES_TIMEOUT
+                                                        : VESTA_CAST_RES_UNVERIFIED;
+        goto cleanup;
+    }
+
+    /* Connect to Default Media Receiver session and send fixed flash LOAD */
+    ESP_LOGI(TAG, "Chromecast Default Media Receiver ready; sending LOAD for media=%s", spec->id);
+    if (!cast_send_json(ssl, transport_id, NS_CONNECTION, "{\"type\":\"CONNECT\"}")) {
+        goto cleanup;
+    }
+
+    char load_json[512];
+    snprintf(load_json, sizeof(load_json),
+             "{\"type\":\"LOAD\",\"requestId\":3,\"autoplay\":true,"
+             "\"media\":{\"contentId\":\"%s\",\"contentType\":\"%s\","
+             "\"streamType\":\"BUFFERED\",\"metadata\":{\"metadataType\":0,\"title\":\"%s\"}}}",
+             spec->content_url, spec->content_type, spec->title);
+    if (!cast_send_json(ssl, transport_id, NS_MEDIA, load_json)) {
+        goto cleanup;
+    }
+
+    /* 4. Honesty contract: wait for MEDIA_STATUS confirming playerState == PLAYING */
+    bool playing_confirmed = false;
+    char pstate[24] = {0};
+
+    for (int i = 0; i < 16 && rem_ms(deadline_us) > 250; i++) {
+        if (!cast_recv_msg(ssl, rx)) break;
+        handle_heartbeat_if_ping(ssl, rx);
+        if (strcmp(rx->ns, NS_MEDIA) == 0) {
+            if (strstr(rx->payload, "\"LOAD_FAILED\"") != NULL ||
+                strstr(rx->payload, "\"INVALID_REQUEST\"") != NULL) {
+                strlcpy(out_report->final_state, "load_failed", sizeof(out_report->final_state));
+                break;
+            }
+            if (parse_media_player_state(rx->payload, pstate, sizeof(pstate))) {
+                if (strcasecmp(pstate, "PLAYING") == 0) {
+                    playing_confirmed = true;
+                    strlcpy(out_report->final_state, "playing", sizeof(out_report->final_state));
+                    break;
+                } else if (strcasecmp(pstate, "BUFFERING") == 0) {
+                    strlcpy(out_report->final_state, "buffering", sizeof(out_report->final_state));
+                } else if (strcasecmp(pstate, "IDLE") == 0) {
+                    strlcpy(out_report->final_state, "idle", sizeof(out_report->final_state));
+                }
+            }
+        }
+    }
+
+    if (playing_confirmed) {
+        out_report->state_confirmed = true;
+        out_report->result = VESTA_CAST_RES_CONFIRMED;
+        ESP_LOGI(TAG, "Chromecast playback confirmed (media=%s, state=playing)", spec->id);
+    } else if (rem_ms(deadline_us) <= 0) {
+        out_report->result = VESTA_CAST_RES_TIMEOUT;
+    } else {
+        out_report->result = VESTA_CAST_RES_UNVERIFIED;
+        ESP_LOGW(TAG, "Chromecast LOAD sent (media=%s), but PLAYING not confirmed (state=%s)",
+                 spec->id, out_report->final_state);
+    }
+
+cleanup:
+    mbedtls_ssl_close_notify(ssl);
+    mbedtls_ssl_free(ssl);
+    mbedtls_ssl_config_free(conf);
+    free(ssl);
+    free(conf);
+    free(rx);
+    close(sock);
+}

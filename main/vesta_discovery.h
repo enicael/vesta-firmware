@@ -63,6 +63,18 @@ esp_err_t vesta_discovery_run_presence(const char *target,
  */
 bool vesta_discovery_locate_firetv_adb(int64_t deadline_us, uint32_t *out_ipv4_net);
 
+/**
+ * Internal RAM-only helper to locate the Chromecast's local IPv4 for Cast v2
+ * (TLS TCP 8009). Never logs or exports the IP address.
+ */
+bool vesta_discovery_locate_chromecast(int64_t deadline_us, uint32_t *out_ipv4_net);
+
+/**
+ * Internal RAM-only helper returning cached Xbox Series S local IPv4 (if seen).
+ * Never logs or exports the IP address.
+ */
+bool vesta_discovery_get_xbox_cached_ipv4(uint32_t *out_ipv4_net);
+
 #ifdef __cplusplus
 }
 #endif

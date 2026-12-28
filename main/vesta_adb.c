@@ -47,8 +47,8 @@ static const char *TAG = "vesta_adb";
 #define ADB_NVS_NS               "vesta_adb"
 #define ADB_NVS_KEY_DER          "rsa2048_der"
 
-#define ADB_CONNECT_TIMEOUT_MS   1500
-#define ADB_IO_STEP_TIMEOUT_MS   3500
+#define ADB_CONNECT_TIMEOUT_MS   1200
+#define ADB_IO_STEP_TIMEOUT_MS   3000
 #define ADB_MAX_RX_PAYLOAD       4096
 #define ADB_DUMPSYS_MAX_BYTES    24576
 
@@ -125,6 +125,95 @@ bool vesta_firetv_parse_action(const char *str, vesta_firetv_action_t *out_actio
     }
     if (strcasecmp(str, "home") == 0) {
         *out_action = VESTA_FIRETV_ACTION_HOME;
+        return true;
+    }
+    return false;
+}
+
+/*
+ * Fixed allowlist table of known Fire TV Stick apps stored in flash (.rodata).
+ * Zero free names, zero arbitrary packages, zero string interpolation.
+ */
+typedef struct {
+    vesta_firetv_app_t app;
+    const char *id;
+    const char *display_name;
+    const char *launch_cmds[3];
+    const char *pkg_match_primary;
+    const char *pkg_match_fallback;
+} vesta_firetv_app_spec_t;
+
+static const vesta_firetv_app_spec_t s_firetv_apps[] = {
+    {
+        .app = VESTA_FIRETV_APP_PRIME_VIDEO,
+        .id = "prime-video",
+        .display_name = "Prime Video",
+        .launch_cmds = {
+            "shell:am start -n com.amazon.firebat/com.amazon.firebatcore.deeplink.DeepLinkRoutingActivity",
+            "shell:monkey -p com.amazon.avod -c android.intent.category.LEANBACK_LAUNCHER 1",
+            "shell:monkey -p com.amazon.firebat -c android.intent.category.LEANBACK_LAUNCHER 1",
+        },
+        .pkg_match_primary = "com.amazon.firebat",
+        .pkg_match_fallback = "com.amazon.avod",
+    },
+    {
+        .app = VESTA_FIRETV_APP_PARAMOUNT,
+        .id = "paramount",
+        .display_name = "Paramount+",
+        .launch_cmds = {
+            "shell:monkey -p com.cbs.ca -c android.intent.category.LEANBACK_LAUNCHER 1",
+            "shell:monkey -p com.cbs.ca -c android.intent.category.LAUNCHER 1",
+            "shell:monkey -p com.cbs.ott -c android.intent.category.LEANBACK_LAUNCHER 1",
+        },
+        .pkg_match_primary = "com.cbs.ca",
+        .pkg_match_fallback = "com.cbs.ott",
+    },
+};
+
+static const vesta_firetv_app_spec_t *get_firetv_app_spec(vesta_firetv_app_t app)
+{
+    for (size_t i = 0; i < sizeof(s_firetv_apps) / sizeof(s_firetv_apps[0]); i++) {
+        if (s_firetv_apps[i].app == app) {
+            return &s_firetv_apps[i];
+        }
+    }
+    return NULL;
+}
+
+const char *vesta_firetv_app_to_id(vesta_firetv_app_t app)
+{
+    const vesta_firetv_app_spec_t *spec = get_firetv_app_spec(app);
+    return spec ? spec->id : "unknown";
+}
+
+const char *vesta_firetv_app_to_display_name(vesta_firetv_app_t app)
+{
+    const vesta_firetv_app_spec_t *spec = get_firetv_app_spec(app);
+    return spec ? spec->display_name : "Unknown";
+}
+
+bool vesta_firetv_parse_app(const char *str, vesta_firetv_app_t *out_app)
+{
+    if (!str || !out_app) {
+        return false;
+    }
+    if (strcasecmp(str, "prime-video") == 0 ||
+        strcasecmp(str, "prime_video") == 0 ||
+        strcasecmp(str, "primevideo") == 0 ||
+        strcasecmp(str, "prime") == 0 ||
+        strcasecmp(str, "prime video") == 0 ||
+        strcasecmp(str, "amazon prime") == 0 ||
+        strcasecmp(str, "amazon prime video") == 0) {
+        *out_app = VESTA_FIRETV_APP_PRIME_VIDEO;
+        return true;
+    }
+    if (strcasecmp(str, "paramount") == 0 ||
+        strcasecmp(str, "paramount+") == 0 ||
+        strcasecmp(str, "paramount-plus") == 0 ||
+        strcasecmp(str, "paramount_plus") == 0 ||
+        strcasecmp(str, "paramountplus") == 0 ||
+        strcasecmp(str, "paramount plus") == 0) {
+        *out_app = VESTA_FIRETV_APP_PARAMOUNT;
         return true;
     }
     return false;
@@ -633,6 +722,116 @@ static bool adb_run_fixed_shell(int sock, uint32_t local_id, const char *fixed_s
     return inspect_power_state ? found_wakefulness : (opened && closed_clean);
 }
 
+static bool adb_read_power_state(int sock, uint32_t *stream_id, int64_t deadline_us,
+                                 char *out_state, size_t out_state_len,
+                                 bool *out_awake, bool *out_display_off)
+{
+    if (out_state && out_state_len > 0) {
+        strlcpy(out_state, "unknown", out_state_len);
+    }
+    if (out_awake) *out_awake = false;
+    if (out_display_off) *out_display_off = false;
+
+    uint32_t local_id = (*stream_id)++;
+    static const char CMD[] = "shell:dumpsys power";
+    if (!adb_send_packet(sock, ADB_CMD_OPEN, local_id, 0,
+                         CMD, (uint32_t)(strlen(CMD) + 1), deadline_us)) {
+        return false;
+    }
+
+    uint8_t *rx = calloc(1, ADB_MAX_RX_PAYLOAD + 64);
+    if (!rx) {
+        return false;
+    }
+
+    uint32_t remote_id = 0;
+    bool found_wake = false;
+    bool found_disp = false;
+    size_t total_read = 0;
+    char overlap[33] = {0};
+
+    for (int iter = 0; iter < 64; iter++) {
+        adb_header_t hdr = {0};
+        if (!adb_recv_packet(sock, &hdr, rx + 32, ADB_MAX_RX_PAYLOAD, deadline_us)) {
+            break;
+        }
+        if (hdr.command == ADB_CMD_OKAY && hdr.arg1 == local_id) {
+            remote_id = hdr.arg0;
+        } else if (hdr.command == ADB_CMD_WRTE && hdr.arg1 == local_id) {
+            remote_id = hdr.arg0;
+            uint32_t n = (hdr.data_length <= ADB_MAX_RX_PAYLOAD) ? hdr.data_length : ADB_MAX_RX_PAYLOAD;
+            rx[32 + n] = '\0';
+            total_read += n;
+
+            adb_send_packet(sock, ADB_CMD_OKAY, local_id, remote_id, NULL, 0, deadline_us);
+
+            size_t ov_len = strlen(overlap);
+            if (ov_len > 0) {
+                memcpy(rx + 32 - ov_len, overlap, ov_len);
+            }
+            const char *text = (const char *)(rx + 32 - ov_len);
+
+            if (!found_wake) {
+                if (strstr(text, "mWakefulness=Awake") != NULL) {
+                    if (out_awake) *out_awake = true;
+                    if (out_state) strlcpy(out_state, "awake", out_state_len);
+                    found_wake = true;
+                } else if (strstr(text, "mWakefulness=Dozing") != NULL) {
+                    if (out_awake) *out_awake = false;
+                    if (out_state) strlcpy(out_state, "dozing", out_state_len);
+                    found_wake = true;
+                } else if (strstr(text, "mWakefulness=Asleep") != NULL) {
+                    if (out_awake) *out_awake = false;
+                    if (out_state) strlcpy(out_state, "asleep", out_state_len);
+                    found_wake = true;
+                }
+            }
+            if (!found_disp) {
+                if (strstr(text, "Display Power: state=OFF") != NULL) {
+                    if (out_display_off) *out_display_off = true;
+                    found_disp = true;
+                } else if (strstr(text, "Display Power: state=ON") != NULL) {
+                    if (out_display_off) *out_display_off = false;
+                    found_disp = true;
+                }
+            }
+
+            size_t total_chunk = ov_len + n;
+            size_t keep = (total_chunk > 32) ? 32 : total_chunk;
+            memcpy(overlap, text + total_chunk - keep, keep);
+            overlap[keep] = '\0';
+
+            if ((found_wake && found_disp) || total_read >= ADB_DUMPSYS_MAX_BYTES) {
+                adb_send_packet(sock, ADB_CMD_CLSE, local_id, remote_id, NULL, 0, deadline_us);
+                break;
+            }
+        } else if (hdr.command == ADB_CMD_CLSE && hdr.arg1 == local_id) {
+            remote_id = hdr.arg0;
+            adb_send_packet(sock, ADB_CMD_CLSE, local_id, remote_id, NULL, 0, deadline_us);
+            break;
+        }
+    }
+
+    free(rx);
+    return found_wake || found_disp;
+}
+
+static bool adb_wake_firetv_and_tv(int sock, uint32_t *stream_id, int64_t deadline_us)
+{
+    /* KEYCODE_WAKEUP (224) wakes Fire OS; KEYCODE_HOME (3) triggers HDMI-CEC One Touch Play on TV */
+    bool w = adb_run_fixed_shell(sock, (*stream_id)++, "shell:input keyevent 224",
+                                 deadline_us, false, NULL, 0, NULL);
+    bool h = false;
+    if (rem_ms(deadline_us) > 500) {
+        h = adb_run_fixed_shell(sock, (*stream_id)++, "shell:input keyevent 3",
+                                deadline_us, false, NULL, 0, NULL);
+    }
+    if ((w || h) && rem_ms(deadline_us) > 450) {
+        vTaskDelay(pdMS_TO_TICKS(350));
+    }
+    return w || h;
+}
+
 void vesta_adb_execute_firetv_action(uint32_t target_ipv4_net,
                                      vesta_firetv_action_t action,
                                      int64_t deadline_us,
@@ -643,6 +842,7 @@ void vesta_adb_execute_firetv_action(uint32_t target_ipv4_net,
     }
     memset(out_report, 0, sizeof(*out_report));
     out_report->result = VESTA_ADB_RES_ERROR;
+    strlcpy(out_report->initial_state, "unknown", sizeof(out_report->initial_state));
     strlcpy(out_report->power_state, "unknown", sizeof(out_report->power_state));
 
     if (target_ipv4_net == 0) {
@@ -672,27 +872,32 @@ void vesta_adb_execute_firetv_action(uint32_t target_ipv4_net,
     }
 
     out_report->adb_authorized = true;
+    uint32_t stream_id = 1;
+
+    /* State-first: inspect Fire TV power/display state before executing */
+    bool init_awake = false;
+    bool init_disp_off = false;
+    adb_read_power_state(sock, &stream_id, deadline_us,
+                         out_report->initial_state, sizeof(out_report->initial_state),
+                         &init_awake, &init_disp_off);
+    ESP_LOGI(TAG, "Fire TV Stick pre-check: state=%s disp_off=%s action=%s",
+             out_report->initial_state, init_disp_off ? "yes" : "no",
+             vesta_firetv_action_to_str(action));
+
+    /* If sleeping or display off before navigation, wake first */
+    if (action != VESTA_FIRETV_ACTION_WAKE && (!init_awake || init_disp_off)) {
+        out_report->woke_before_exec = true;
+        adb_wake_firetv_and_tv(sock, &stream_id, deadline_us);
+    }
 
     /* Strict closed table of fixed ADB shell commands — zero user string interpolation */
     bool cmd_ok = false;
-    uint32_t stream_id = 1;
 
     switch (action) {
-        case VESTA_FIRETV_ACTION_WAKE: {
-            /* KEYCODE_WAKEUP (224) wakes Fire OS; KEYCODE_HOME (3) triggers HDMI-CEC One Touch Play on TV */
-            bool wake_ok = adb_run_fixed_shell(sock, stream_id++, "shell:input keyevent 224",
-                                               deadline_us, false, NULL, 0, NULL);
-            bool home_ok = false;
-            if (rem_ms(deadline_us) > 500) {
-                home_ok = adb_run_fixed_shell(sock, stream_id++, "shell:input keyevent 3",
-                                              deadline_us, false, NULL, 0, NULL);
-            }
-            cmd_ok = wake_ok || home_ok;
-            if (cmd_ok && rem_ms(deadline_us) > 600) {
-                vTaskDelay(pdMS_TO_TICKS(450));
-            }
+        case VESTA_FIRETV_ACTION_WAKE:
+            out_report->woke_before_exec = true;
+            cmd_ok = adb_wake_firetv_and_tv(sock, &stream_id, deadline_us);
             break;
-        }
 
         case VESTA_FIRETV_ACTION_UP:
             cmd_ok = adb_run_fixed_shell(sock, stream_id++, "shell:input keyevent 19",
@@ -746,11 +951,11 @@ void vesta_adb_execute_firetv_action(uint32_t target_ipv4_net,
 
     /* Honesty contract: verify real power/wake state directly from Fire TV Stick */
     bool awake = false;
-    bool state_read = adb_run_fixed_shell(sock, stream_id++, "shell:dumpsys power",
-                                          deadline_us, true,
-                                          out_report->power_state,
-                                          sizeof(out_report->power_state),
-                                          &awake);
+    bool disp_off = false;
+    bool state_read = adb_read_power_state(sock, &stream_id, deadline_us,
+                                           out_report->power_state,
+                                           sizeof(out_report->power_state),
+                                           &awake, &disp_off);
     close(sock);
 
     if (state_read && awake) {
@@ -766,5 +971,239 @@ void vesta_adb_execute_firetv_action(uint32_t target_ipv4_net,
         out_report->result = VESTA_ADB_RES_UNVERIFIED;
         ESP_LOGW(TAG, "Fire TV Stick action '%s' sent, but state unverified (power_state=%s)",
                  vesta_firetv_action_to_str(action), out_report->power_state);
+    }
+}
+
+/* Executes a fixed shell command and checks whether stdout matches either needle1 or needle2 */
+static bool adb_run_fixed_shell_match(int sock, uint32_t local_id,
+                                      const char *fixed_shell_dest,
+                                      int64_t deadline_us,
+                                      const char *needle1,
+                                      const char *needle2,
+                                      bool stop_early_on_match,
+                                      size_t max_bytes,
+                                      bool *out_matched)
+{
+    if (out_matched) {
+        *out_matched = false;
+    }
+    if (!adb_send_packet(sock, ADB_CMD_OPEN, local_id, 0,
+                         fixed_shell_dest, (uint32_t)(strlen(fixed_shell_dest) + 1),
+                         deadline_us)) {
+        return false;
+    }
+
+    uint8_t *rx = calloc(1, ADB_MAX_RX_PAYLOAD + 64);
+    if (!rx) {
+        return false;
+    }
+
+    uint32_t remote_id = 0;
+    bool opened = false;
+    bool closed_clean = false;
+    bool matched = false;
+    size_t total_read = 0;
+    char overlap[49] = {0};
+
+    for (int iter = 0; iter < 64; iter++) {
+        adb_header_t hdr = {0};
+        if (!adb_recv_packet(sock, &hdr, rx + 48, ADB_MAX_RX_PAYLOAD, deadline_us)) {
+            break;
+        }
+
+        if (hdr.command == ADB_CMD_OKAY && hdr.arg1 == local_id) {
+            remote_id = hdr.arg0;
+            opened = true;
+        } else if (hdr.command == ADB_CMD_WRTE && hdr.arg1 == local_id) {
+            remote_id = hdr.arg0;
+            uint32_t n = (hdr.data_length <= ADB_MAX_RX_PAYLOAD) ? hdr.data_length : ADB_MAX_RX_PAYLOAD;
+            rx[48 + n] = '\0';
+            total_read += n;
+
+            adb_send_packet(sock, ADB_CMD_OKAY, local_id, remote_id, NULL, 0, deadline_us);
+
+            size_t ov_len = strlen(overlap);
+            if (ov_len > 0) {
+                memcpy(rx + 48 - ov_len, overlap, ov_len);
+            }
+            const char *text = (const char *)(rx + 48 - ov_len);
+
+            if (!matched) {
+                if ((needle1 && strstr(text, needle1) != NULL) ||
+                    (needle2 && strstr(text, needle2) != NULL)) {
+                    matched = true;
+                }
+            }
+
+            size_t total_chunk = ov_len + n;
+            size_t keep = (total_chunk > 48) ? 48 : total_chunk;
+            memcpy(overlap, text + total_chunk - keep, keep);
+            overlap[keep] = '\0';
+
+            if ((stop_early_on_match && matched) || total_read >= max_bytes) {
+                adb_send_packet(sock, ADB_CMD_CLSE, local_id, remote_id, NULL, 0, deadline_us);
+                closed_clean = true;
+                break;
+            }
+        } else if (hdr.command == ADB_CMD_CLSE && hdr.arg1 == local_id) {
+            remote_id = hdr.arg0;
+            adb_send_packet(sock, ADB_CMD_CLSE, local_id, remote_id, NULL, 0, deadline_us);
+            closed_clean = true;
+            break;
+        }
+    }
+
+    free(rx);
+    if (out_matched) {
+        *out_matched = matched;
+    }
+    return opened && closed_clean;
+}
+
+void vesta_adb_open_firetv_app(uint32_t target_ipv4_net,
+                               vesta_firetv_app_t app,
+                               int64_t deadline_us,
+                               vesta_adb_exec_report_t *out_report)
+{
+    if (!out_report) {
+        return;
+    }
+    memset(out_report, 0, sizeof(*out_report));
+    out_report->result = VESTA_ADB_RES_ERROR;
+    strlcpy(out_report->initial_state, "unknown", sizeof(out_report->initial_state));
+    strlcpy(out_report->power_state, "unknown", sizeof(out_report->power_state));
+
+    const vesta_firetv_app_spec_t *spec = get_firetv_app_spec(app);
+    if (!spec) {
+        return;
+    }
+
+    if (target_ipv4_net == 0) {
+        out_report->result = VESTA_ADB_RES_UNREACHABLE;
+        return;
+    }
+
+    if (vesta_adb_ensure_key() != ESP_OK) {
+        out_report->result = VESTA_ADB_RES_ERROR;
+        return;
+    }
+
+    int sock = tcp_connect_bounded(target_ipv4_net, ADB_PORT, deadline_us);
+    if (sock < 0) {
+        ESP_LOGW(TAG, "Fire TV Stick ADB port unreachable for app launch");
+        out_report->result = (rem_ms(deadline_us) <= 0) ? VESTA_ADB_RES_TIMEOUT
+                                                        : VESTA_ADB_RES_UNREACHABLE;
+        return;
+    }
+
+    vesta_adb_result_t hs = adb_handshake(sock, deadline_us);
+    if (hs != VESTA_ADB_RES_CONFIRMED) {
+        close(sock);
+        out_report->result = hs;
+        out_report->adb_authorized = false;
+        return;
+    }
+    out_report->adb_authorized = true;
+
+    uint32_t stream_id = 1;
+
+    /* 1. State-first: inspect Fire TV power/display state before launching */
+    bool init_awake = false;
+    bool init_disp_off = false;
+    adb_read_power_state(sock, &stream_id, deadline_us,
+                         out_report->initial_state, sizeof(out_report->initial_state),
+                         &init_awake, &init_disp_off);
+    ESP_LOGI(TAG, "Fire TV Stick pre-check for app '%s': state=%s disp_off=%s",
+             spec->id, out_report->initial_state, init_disp_off ? "yes" : "no");
+
+    /* Wake Fire TV + trigger HDMI-CEC on TV if sleeping or display is off */
+    if (!init_awake || init_disp_off) {
+        out_report->woke_before_exec = true;
+        adb_wake_firetv_and_tv(sock, &stream_id, deadline_us);
+        bool after_awake = false;
+        bool after_disp_off = false;
+        adb_read_power_state(sock, &stream_id, deadline_us,
+                             out_report->power_state, sizeof(out_report->power_state),
+                             &after_awake, &after_disp_off);
+        if (!after_awake) {
+            ESP_LOGW(TAG, "Fire TV Stick did not wake before launching '%s' (state=%s)",
+                     spec->id, out_report->power_state);
+            close(sock);
+            out_report->result = (rem_ms(deadline_us) <= 0) ? VESTA_ADB_RES_TIMEOUT
+                                                            : VESTA_ADB_RES_UNVERIFIED;
+            return;
+        }
+    } else {
+        strlcpy(out_report->power_state, out_report->initial_state, sizeof(out_report->power_state));
+    }
+
+    /* 2. Launch from fixed flash command table (am start / monkey LEANBACK_LAUNCHER) */
+    bool launch_ok = false;
+    for (size_t i = 0; i < 3 && spec->launch_cmds[i] != NULL; i++) {
+        if (rem_ms(deadline_us) <= 1200) {
+            break;
+        }
+        bool matched_ok = false;
+        bool closed = adb_run_fixed_shell_match(sock, stream_id++,
+                                                spec->launch_cmds[i],
+                                                deadline_us,
+                                                "Starting: Intent",
+                                                "Events injected: 1",
+                                                false,
+                                                4096,
+                                                &matched_ok);
+        if (closed && matched_ok) {
+            launch_ok = true;
+            ESP_LOGI(TAG, "Fire TV Stick app '%s' launch accepted (slot=%u)",
+                     spec->id, (unsigned)i);
+            break;
+        }
+    }
+
+    if (!launch_ok) {
+        ESP_LOGW(TAG, "Fire TV Stick app '%s' launch did not report activity started (rem_ms=%lld)",
+                 spec->id, (long long)rem_ms(deadline_us));
+        close(sock);
+        out_report->result = (rem_ms(deadline_us) <= 0) ? VESTA_ADB_RES_TIMEOUT
+                                                        : VESTA_ADB_RES_UNVERIFIED;
+        return;
+    }
+
+    /* 3. Honesty contract: verify app is actually in foreground via dumpsys activity top */
+    bool app_in_fg = false;
+    for (int attempt = 0; attempt < 2 && !app_in_fg; attempt++) {
+        int wait_ms = (attempt == 0) ? 600 : 600;
+        if (rem_ms(deadline_us) > wait_ms + 600) {
+            vTaskDelay(pdMS_TO_TICKS(wait_ms));
+        }
+        if (rem_ms(deadline_us) <= 400) {
+            break;
+        }
+        adb_run_fixed_shell_match(sock, stream_id++,
+                                  "shell:dumpsys activity top",
+                                  deadline_us,
+                                  spec->pkg_match_primary,
+                                  spec->pkg_match_fallback,
+                                  true,
+                                  8192,
+                                  &app_in_fg);
+    }
+
+    close(sock);
+
+    if (app_in_fg) {
+        out_report->state_confirmed = true;
+        out_report->result = VESTA_ADB_RES_CONFIRMED;
+        strlcpy(out_report->power_state, "awake", sizeof(out_report->power_state));
+        strlcpy(out_report->confirmed_app, spec->id, sizeof(out_report->confirmed_app));
+        ESP_LOGI(TAG, "Fire TV Stick app '%s' confirmed open in foreground", spec->id);
+    } else if (rem_ms(deadline_us) <= 0) {
+        out_report->state_confirmed = false;
+        out_report->result = VESTA_ADB_RES_TIMEOUT;
+    } else {
+        out_report->state_confirmed = false;
+        out_report->result = VESTA_ADB_RES_UNVERIFIED;
+        ESP_LOGW(TAG, "Fire TV Stick app '%s' launch sent, but foreground state not confirmed",
+                 spec->id);
     }
 }

@@ -16,6 +16,7 @@
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "vesta_wifi.h"
+#include "vesta_xbox.h"
 
 static const char *TAG = "vesta_disc";
 
@@ -892,6 +893,7 @@ static bool probe_xbox_udp(uint32_t target_ipv4_net, int64_t deadline_us,
         ssize_t n = recvfrom(sock, rx_buf, rx_buf_len, 0,
                              (struct sockaddr *)&src, &slen);
         if (n >= 4 && (uint8_t)rx_buf[0] == 0xdd && (uint8_t)rx_buf[1] == 0x01) {
+            vesta_xbox_learn_from_discovery_packet((const uint8_t *)rx_buf, (size_t)n);
             xSemaphoreTake(s_disc_lock, portMAX_DELAY);
             record_real_device_locked(VESTA_DEV_KIND_XBOX, src.sin_addr.s_addr, 5050,
                                       "Xbox Series S", VESTA_DEV_STATE_PRESENT, VESTA_CONF_HIGH);
@@ -1166,7 +1168,10 @@ static bool target_matches_entry(const char *target, const vesta_device_entry_t 
         case VESTA_DEV_KIND_XBOX:
             return strcasecmp(target, "xbox") == 0 || strcasecmp(target, "xbox-series-s") == 0;
         case VESTA_DEV_KIND_CHROMECAST:
-            return strcasecmp(target, "chromecast") == 0;
+            return strcasecmp(target, "chromecast") == 0 ||
+                   strcasecmp(target, "sala-de-estar") == 0 ||
+                   strcasecmp(target, "sala de estar") == 0 ||
+                   strcasecmp(target, "chromecast-sala") == 0;
         case VESTA_DEV_KIND_FIRETV:
             return strcasecmp(target, "fire-tv") == 0 || strcasecmp(target, "firetv") == 0 ||
                    strcasecmp(target, "fire-tv-stick") == 0;
@@ -1606,5 +1611,69 @@ bool vesta_discovery_locate_firetv_adb(int64_t deadline_us, uint32_t *out_ipv4_n
         return true;
     }
 
+    return false;
+}
+
+bool vesta_discovery_locate_chromecast(int64_t deadline_us, uint32_t *out_ipv4_net)
+{
+    if (!out_ipv4_net || !s_disc_lock) {
+        return false;
+    }
+    *out_ipv4_net = 0;
+
+    /* 1. Fast path: check in-RAM discovery cache */
+    xSemaphoreTake(s_disc_lock, portMAX_DELAY);
+    for (int i = 0; i < VESTA_MAX_TRACKED_DEVICES; i++) {
+        if (s_devices[i].in_use && s_devices[i].kind == VESTA_DEV_KIND_CHROMECAST &&
+            s_devices[i].ipv4_net != 0) {
+            *out_ipv4_net = s_devices[i].ipv4_net;
+            xSemaphoreGive(s_disc_lock);
+            return true;
+        }
+    }
+    xSemaphoreGive(s_disc_lock);
+
+    if (!vesta_wifi_is_connected()) {
+        return false;
+    }
+
+    /* 2. Quick mDNS + SSDP lookup */
+    char *rx_buf = calloc(1, VESTA_PROBE_RX_BUF_SIZE);
+    if (rx_buf) {
+        probe_mdns(deadline_us, rx_buf, VESTA_PROBE_RX_BUF_SIZE);
+        probe_ssdp(deadline_us, rx_buf, VESTA_PROBE_RX_BUF_SIZE);
+        free(rx_buf);
+    }
+
+    xSemaphoreTake(s_disc_lock, portMAX_DELAY);
+    for (int i = 0; i < VESTA_MAX_TRACKED_DEVICES; i++) {
+        if (s_devices[i].in_use && s_devices[i].kind == VESTA_DEV_KIND_CHROMECAST &&
+            s_devices[i].ipv4_net != 0) {
+            *out_ipv4_net = s_devices[i].ipv4_net;
+            xSemaphoreGive(s_disc_lock);
+            return true;
+        }
+    }
+    xSemaphoreGive(s_disc_lock);
+
+    return false;
+}
+
+bool vesta_discovery_get_xbox_cached_ipv4(uint32_t *out_ipv4_net)
+{
+    if (!out_ipv4_net || !s_disc_lock) {
+        return false;
+    }
+    *out_ipv4_net = 0;
+    xSemaphoreTake(s_disc_lock, portMAX_DELAY);
+    for (int i = 0; i < VESTA_MAX_TRACKED_DEVICES; i++) {
+        if (s_devices[i].in_use && s_devices[i].kind == VESTA_DEV_KIND_XBOX &&
+            s_devices[i].ipv4_net != 0) {
+            *out_ipv4_net = s_devices[i].ipv4_net;
+            xSemaphoreGive(s_disc_lock);
+            return true;
+        }
+    }
+    xSemaphoreGive(s_disc_lock);
     return false;
 }

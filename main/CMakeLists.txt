@@ -10,6 +10,8 @@ idf_component_register(
         "vesta_dedup.c"
         "vesta_discovery.c"
         "vesta_adb.c"
+        "vesta_cast.c"
+        "vesta_xbox.c"
         "vesta_cmd.c"
     INCLUDE_DIRS "."
     REQUIRES

@@ -16,6 +16,7 @@
 #include "esp_timer.h"
 #include "sdkconfig.h"
 #include "vesta_adb.h"
+#include "vesta_cast.h"
 #include "vesta_dedup.h"
 #include "vesta_discovery.h"
 #include "vesta_led.h"
@@ -23,6 +24,7 @@
 #include "vesta_time.h"
 #include "vesta_version.h"
 #include "vesta_wifi.h"
+#include "vesta_xbox.h"
 
 static const char *TAG = "vesta_cmd";
 
@@ -31,10 +33,12 @@ static const char *TAG = "vesta_cmd";
 #define VESTA_CMD_MAX_TIMEOUT_MS      60000U
 #define VESTA_CMD_MAX_EXPIRY_WINDOW_S 300LL
 #define VESTA_CMD_QUEUE_DEPTH         8
-#define VESTA_CMD_WORKER_STACK_SIZE   8192
+#define VESTA_CMD_WORKER_STACK_SIZE   10240
 #define VESTA_DISCOVER_MAX_BUDGET_MS  7000LL
 #define VESTA_PRESENCE_MAX_BUDGET_MS  3500LL
-#define VESTA_ADB_MAX_BUDGET_MS       12000LL
+#define VESTA_ADB_MAX_BUDGET_MS       10000LL
+#define VESTA_CAST_MAX_BUDGET_MS      11000LL
+#define VESTA_XBOX_MAX_BUDGET_MS      9000LL
 
 typedef struct {
     char channel_vesta_id[33];
@@ -93,6 +97,8 @@ static vesta_cmd_type_t parse_allowlisted_command(const char *name)
     if (strcmp(name, "device.wake") == 0)      return VESTA_CMD_DEVICE_WAKE;
     if (strcmp(name, "device.power.on") == 0)  return VESTA_CMD_DEVICE_POWER_ON;
     if (strcmp(name, "device.power.off") == 0) return VESTA_CMD_DEVICE_POWER_OFF;
+    if (strcmp(name, "device.app.open") == 0)  return VESTA_CMD_DEVICE_APP_OPEN;
+    if (strcmp(name, "device.media") == 0)     return VESTA_CMD_DEVICE_MEDIA;
     if (strcmp(name, "firmware.update") == 0)  return VESTA_CMD_FIRMWARE_UPDATE;
     return VESTA_CMD_UNKNOWN;
 }
@@ -458,6 +464,154 @@ static bool is_echo_dot_target(const char *target)
            strcasecmp(target, "alexa") == 0;
 }
 
+static bool is_chromecast_target(const char *target)
+{
+    if (!target) return false;
+    return strcasecmp(target, "chromecast") == 0 ||
+           strcasecmp(target, "sala-de-estar") == 0 ||
+           strcasecmp(target, "sala de estar") == 0 ||
+           strcasecmp(target, "chromecast-sala") == 0 ||
+           strcasecmp(target, "living-room") == 0;
+}
+
+static bool is_xbox_target(const char *target)
+{
+    if (!target) return false;
+    return strcasecmp(target, "xbox") == 0 ||
+           strcasecmp(target, "xbox-series-s") == 0 ||
+           strcasecmp(target, "xbox-s") == 0;
+}
+
+static void execute_xbox_wake(const vesta_cmd_envelope_t *env,
+                              int64_t start_us,
+                              vesta_cmd_status_t *out_status,
+                              const char **out_reason,
+                              cJSON **out_data)
+{
+    *out_status = VESTA_CMD_STATUS_FAILED;
+    *out_reason = "internal_error";
+    *out_data = NULL;
+
+    int64_t deadline_us = compute_probe_deadline_us(start_us, env->timeout_ms,
+                                                    VESTA_XBOX_MAX_BUDGET_MS);
+
+    uint32_t cached_ip = 0;
+    vesta_discovery_get_xbox_cached_ipv4(&cached_ip);
+
+    vesta_xbox_wake_report_t report = {0};
+    vesta_xbox_wake_local(cached_ip, deadline_us, &report);
+
+    cJSON *data = cJSON_CreateObject();
+    if (!data) {
+        *out_reason = "out_of_memory";
+        return;
+    }
+    cJSON_AddStringToObject(data, "device", "Xbox Series S");
+    cJSON_AddStringToObject(data, "type", "console");
+    cJSON_AddStringToObject(data, "action", "wake");
+    cJSON_AddStringToObject(data, "initial_state", report.initial_state);
+    cJSON_AddBoolToObject(data, "woke_before_exec", report.woke_before_exec);
+    cJSON_AddBoolToObject(data, "live_id_known", report.live_id_known);
+    cJSON_AddBoolToObject(data, "state_confirmed", report.state_confirmed);
+    cJSON_AddStringToObject(data, "state", report.final_state);
+
+    int64_t elapsed_ms = (esp_timer_get_time() - start_us) / 1000LL;
+    if (elapsed_ms > (int64_t)env->timeout_ms || report.result == VESTA_XBOX_RES_TIMEOUT) {
+        *out_status = VESTA_CMD_STATUS_TIMEOUT;
+        *out_reason = "execution_timeout";
+    } else if (report.result == VESTA_XBOX_RES_CONFIRMED && report.state_confirmed) {
+        *out_status = VESTA_CMD_STATUS_SUCCESS;
+        *out_reason = NULL;
+    } else if (report.result == VESTA_XBOX_RES_NEEDS_LEARN) {
+        *out_status = VESTA_CMD_STATUS_UNVERIFIED;
+        *out_reason = "xbox_live_id_not_learned";
+    } else if (report.result == VESTA_XBOX_RES_UNVERIFIED) {
+        *out_status = VESTA_CMD_STATUS_UNVERIFIED;
+        *out_reason = "xbox_wake_not_confirmed";
+    } else {
+        *out_status = VESTA_CMD_STATUS_FAILED;
+        *out_reason = "xbox_wake_error";
+    }
+    *out_data = data;
+}
+
+static void execute_chromecast_media(const vesta_cmd_envelope_t *env,
+                                     vesta_cast_action_t action,
+                                     vesta_cast_media_t media,
+                                     int64_t start_us,
+                                     vesta_cmd_status_t *out_status,
+                                     const char **out_reason,
+                                     cJSON **out_data)
+{
+    *out_status = VESTA_CMD_STATUS_FAILED;
+    *out_reason = "internal_error";
+    *out_data = NULL;
+
+    int64_t deadline_us = compute_probe_deadline_us(start_us, env->timeout_ms,
+                                                    VESTA_CAST_MAX_BUDGET_MS);
+    int64_t now_us = esp_timer_get_time();
+    int64_t locate_deadline_us = now_us + ((deadline_us - now_us) * 3) / 10;
+
+    uint32_t cast_ip = 0;
+    bool located = vesta_discovery_locate_chromecast(locate_deadline_us, &cast_ip);
+
+    cJSON *data = cJSON_CreateObject();
+    if (!data) {
+        *out_reason = "out_of_memory";
+        return;
+    }
+    cJSON_AddStringToObject(data, "device", "Sala de estar");
+    cJSON_AddStringToObject(data, "type", "media_player");
+    cJSON_AddStringToObject(data, "action", vesta_cast_action_to_str(action));
+    if (action == VESTA_CAST_ACTION_PLAY) {
+        cJSON_AddStringToObject(data, "media", vesta_cast_media_to_id(media));
+        cJSON_AddStringToObject(data, "media_title", vesta_cast_media_to_title(media));
+    }
+
+    if (!located || cast_ip == 0) {
+        cJSON_AddBoolToObject(data, "state_confirmed", false);
+        cJSON_AddStringToObject(data, "state", "unreachable");
+        int64_t elapsed_ms = (esp_timer_get_time() - start_us) / 1000LL;
+        if (elapsed_ms > (int64_t)env->timeout_ms) {
+            *out_status = VESTA_CMD_STATUS_TIMEOUT;
+            *out_reason = "execution_timeout";
+        } else {
+            *out_status = VESTA_CMD_STATUS_FAILED;
+            *out_reason = "chromecast_unreachable";
+        }
+        *out_data = data;
+        return;
+    }
+
+    vesta_cast_exec_report_t report = {0};
+    vesta_cast_execute(cast_ip, action, media, deadline_us, &report);
+
+    cJSON_AddStringToObject(data, "initial_state", report.initial_state);
+    cJSON_AddBoolToObject(data, "state_confirmed", report.state_confirmed);
+    cJSON_AddStringToObject(data, "state", report.final_state);
+
+    int64_t elapsed_ms = (esp_timer_get_time() - start_us) / 1000LL;
+    if (elapsed_ms > (int64_t)env->timeout_ms || report.result == VESTA_CAST_RES_TIMEOUT) {
+        *out_status = VESTA_CMD_STATUS_TIMEOUT;
+        *out_reason = "execution_timeout";
+    } else if (report.result == VESTA_CAST_RES_CONFIRMED && report.state_confirmed) {
+        *out_status = VESTA_CMD_STATUS_SUCCESS;
+        *out_reason = NULL;
+    } else if (report.result == VESTA_CAST_RES_UNREACHABLE) {
+        *out_status = VESTA_CMD_STATUS_FAILED;
+        *out_reason = "chromecast_unreachable";
+    } else if (report.result == VESTA_CAST_RES_UNVERIFIED) {
+        *out_status = VESTA_CMD_STATUS_UNVERIFIED;
+        *out_reason = (action == VESTA_CAST_ACTION_STOP)
+                          ? "stop_not_confirmed"
+                          : "playback_not_confirmed";
+    } else {
+        *out_status = VESTA_CMD_STATUS_FAILED;
+        *out_reason = "chromecast_error";
+    }
+    *out_data = data;
+}
+
 static void execute_firetv_command(const vesta_cmd_envelope_t *env,
                                    vesta_firetv_action_t action,
                                    int64_t start_us,
@@ -507,6 +661,8 @@ static void execute_firetv_command(const vesta_cmd_envelope_t *env,
     vesta_adb_execute_firetv_action(firetv_ip, action, deadline_us, &report);
 
     cJSON_AddBoolToObject(data, "adb_authorized", report.adb_authorized);
+    cJSON_AddStringToObject(data, "initial_state", report.initial_state);
+    cJSON_AddBoolToObject(data, "woke_before_exec", report.woke_before_exec);
     cJSON_AddBoolToObject(data, "state_confirmed", report.state_confirmed);
     cJSON_AddStringToObject(data, "state", report.power_state);
 
@@ -526,6 +682,85 @@ static void execute_firetv_command(const vesta_cmd_envelope_t *env,
     } else if (report.result == VESTA_ADB_RES_UNVERIFIED) {
         *out_status = VESTA_CMD_STATUS_UNVERIFIED;
         *out_reason = "device_state_not_confirmed";
+    } else {
+        *out_status = VESTA_CMD_STATUS_FAILED;
+        *out_reason = "firetv_adb_error";
+    }
+    *out_data = data;
+}
+
+static void execute_firetv_app_open(const vesta_cmd_envelope_t *env,
+                                    vesta_firetv_app_t app,
+                                    int64_t start_us,
+                                    vesta_cmd_status_t *out_status,
+                                    const char **out_reason,
+                                    cJSON **out_data)
+{
+    *out_status = VESTA_CMD_STATUS_FAILED;
+    *out_reason = "internal_error";
+    *out_data = NULL;
+
+    int64_t deadline_us = compute_probe_deadline_us(start_us, env->timeout_ms,
+                                                    VESTA_ADB_MAX_BUDGET_MS);
+
+    int64_t now_us = esp_timer_get_time();
+    int64_t locate_deadline_us = now_us + ((deadline_us - now_us) * 5) / 10;
+
+    uint32_t firetv_ip = 0;
+    bool located = vesta_discovery_locate_firetv_adb(locate_deadline_us, &firetv_ip);
+
+    cJSON *data = cJSON_CreateObject();
+    if (!data) {
+        *out_reason = "out_of_memory";
+        return;
+    }
+    cJSON_AddStringToObject(data, "device", "Fire TV Stick");
+    cJSON_AddStringToObject(data, "app", vesta_firetv_app_to_id(app));
+    cJSON_AddStringToObject(data, "app_name", vesta_firetv_app_to_display_name(app));
+
+    if (!located || firetv_ip == 0) {
+        cJSON_AddBoolToObject(data, "adb_authorized", false);
+        cJSON_AddBoolToObject(data, "app_opened", false);
+        cJSON_AddBoolToObject(data, "state_confirmed", false);
+        cJSON_AddStringToObject(data, "state", "unreachable");
+        int64_t elapsed_ms = (esp_timer_get_time() - start_us) / 1000LL;
+        if (elapsed_ms > (int64_t)env->timeout_ms) {
+            *out_status = VESTA_CMD_STATUS_TIMEOUT;
+            *out_reason = "execution_timeout";
+        } else {
+            *out_status = VESTA_CMD_STATUS_FAILED;
+            *out_reason = "firetv_adb_unreachable";
+        }
+        *out_data = data;
+        return;
+    }
+
+    vesta_adb_exec_report_t report = {0};
+    vesta_adb_open_firetv_app(firetv_ip, app, deadline_us, &report);
+
+    cJSON_AddBoolToObject(data, "adb_authorized", report.adb_authorized);
+    cJSON_AddStringToObject(data, "initial_state", report.initial_state);
+    cJSON_AddBoolToObject(data, "woke_before_exec", report.woke_before_exec);
+    cJSON_AddBoolToObject(data, "app_opened", report.state_confirmed);
+    cJSON_AddBoolToObject(data, "state_confirmed", report.state_confirmed);
+    cJSON_AddStringToObject(data, "state", report.state_confirmed ? "open" : report.power_state);
+
+    int64_t elapsed_ms = (esp_timer_get_time() - start_us) / 1000LL;
+    if (elapsed_ms > (int64_t)env->timeout_ms || report.result == VESTA_ADB_RES_TIMEOUT) {
+        *out_status = VESTA_CMD_STATUS_TIMEOUT;
+        *out_reason = "execution_timeout";
+    } else if (report.result == VESTA_ADB_RES_CONFIRMED && report.state_confirmed) {
+        *out_status = VESTA_CMD_STATUS_SUCCESS;
+        *out_reason = NULL;
+    } else if (report.result == VESTA_ADB_RES_AUTH_REQUIRED) {
+        *out_status = VESTA_CMD_STATUS_UNVERIFIED;
+        *out_reason = "adb_authorization_required";
+    } else if (report.result == VESTA_ADB_RES_UNREACHABLE) {
+        *out_status = VESTA_CMD_STATUS_FAILED;
+        *out_reason = "firetv_adb_unreachable";
+    } else if (report.result == VESTA_ADB_RES_UNVERIFIED) {
+        *out_status = VESTA_CMD_STATUS_UNVERIFIED;
+        *out_reason = "app_open_not_confirmed";
     } else {
         *out_status = VESTA_CMD_STATUS_FAILED;
         *out_reason = "firetv_adb_error";
@@ -788,22 +1023,27 @@ static void process_command_job(const vesta_cmd_job_t *job)
         goto cleanup;
     }
 
-    /* 16. Command-specific validation & Stage 4 dispatch */
+    /* 16. Command-specific validation & Stage 6 dispatch */
     if (env->command_type != VESTA_CMD_SYSTEM_STATUS &&
         env->command_type != VESTA_CMD_DEVICE_DISCOVER &&
         env->command_type != VESTA_CMD_DEVICE_PRESENCE &&
         env->command_type != VESTA_CMD_DEVICE_WAKE &&
-        env->command_type != VESTA_CMD_DEVICE_POWER_ON) {
-        ESP_LOGW(TAG, "Rejecting allowlisted command %s (%s): not implemented in Stage 4",
+        env->command_type != VESTA_CMD_DEVICE_POWER_ON &&
+        env->command_type != VESTA_CMD_DEVICE_APP_OPEN &&
+        env->command_type != VESTA_CMD_DEVICE_MEDIA) {
+        ESP_LOGW(TAG, "Rejecting allowlisted command %s (%s): not implemented in Stage 6",
                  env->command_id, env->command_name);
         publish_response(publish_fn, channel_vesta_id, env->command_id,
                          env->command_name, env->target,
-                         VESTA_CMD_STATUS_REJECTED, "command_not_implemented_in_stage4", NULL);
+                         VESTA_CMD_STATUS_REJECTED, "command_not_implemented_in_stage6", NULL);
         vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
         goto cleanup;
     }
 
     vesta_firetv_action_t firetv_action = VESTA_FIRETV_ACTION_WAKE;
+    vesta_firetv_app_t firetv_app = VESTA_FIRETV_APP_PRIME_VIDEO;
+    vesta_cast_action_t cast_action = VESTA_CAST_ACTION_PLAY;
+    vesta_cast_media_t cast_media = VESTA_CAST_MEDIA_DEMO_VIDEO;
 
     if (env->command_type == VESTA_CMD_SYSTEM_STATUS) {
         if (strcmp(env->target, "self") != 0 && strcmp(env->target, channel_vesta_id) != 0) {
@@ -868,12 +1108,12 @@ static void process_command_job(const vesta_cmd_job_t *job)
             goto cleanup;
         }
 
-        if (!is_firetv_target(env->target)) {
-            ESP_LOGW(TAG, "Rejecting %s %s: target '%s' not supported in Stage 4",
+        if (!is_firetv_target(env->target) && !is_xbox_target(env->target)) {
+            ESP_LOGW(TAG, "Rejecting %s %s: target '%s' not supported",
                      env->command_name, env->command_id, env->target);
             publish_response(publish_fn, channel_vesta_id, env->command_id,
                              env->command_name, env->target,
-                             VESTA_CMD_STATUS_REJECTED, "unsupported_target_in_stage4", NULL);
+                             VESTA_CMD_STATUS_REJECTED, "unsupported_target", NULL);
             vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
             goto cleanup;
         }
@@ -891,7 +1131,7 @@ static void process_command_job(const vesta_cmd_job_t *job)
                     goto cleanup;
                 }
                 if (!cJSON_IsString(p) || !vesta_firetv_parse_action(p->valuestring, &firetv_action)) {
-                    ESP_LOGW(TAG, "Rejecting %s %s: unsupported Fire TV action",
+                    ESP_LOGW(TAG, "Rejecting %s %s: unsupported action",
                              env->command_name, env->command_id);
                     publish_response(publish_fn, channel_vesta_id, env->command_id,
                                      env->command_name, env->target,
@@ -899,10 +1139,10 @@ static void process_command_job(const vesta_cmd_job_t *job)
                     vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
                     goto cleanup;
                 }
-                if (env->command_type == VESTA_CMD_DEVICE_POWER_ON &&
+                if ((env->command_type == VESTA_CMD_DEVICE_POWER_ON || is_xbox_target(env->target)) &&
                     firetv_action != VESTA_FIRETV_ACTION_WAKE) {
-                    ESP_LOGW(TAG, "Rejecting device.power.on %s: only 'wake' action allowed",
-                             env->command_id);
+                    ESP_LOGW(TAG, "Rejecting %s %s: only 'wake' action allowed for this target",
+                             env->command_name, env->command_id);
                     publish_response(publish_fn, channel_vesta_id, env->command_id,
                                      env->command_name, env->target,
                                      VESTA_CMD_STATUS_REJECTED, "unsupported_action", NULL);
@@ -910,6 +1150,145 @@ static void process_command_job(const vesta_cmd_job_t *job)
                     goto cleanup;
                 }
             }
+        }
+    } else if (env->command_type == VESTA_CMD_DEVICE_APP_OPEN) {
+        if (is_echo_dot_target(env->target)) {
+            ESP_LOGW(TAG, "Refusing device.app.open %s for Echo Dot: closed for local control",
+                     env->command_id);
+            cJSON *echo_data = cJSON_CreateObject();
+            if (echo_data) {
+                cJSON_AddStringToObject(echo_data, "device", "Echo Dot");
+                cJSON_AddStringToObject(echo_data, "state", "closed_for_local_command");
+                cJSON_AddStringToObject(echo_data, "local_control", "closed");
+            }
+            publish_response(publish_fn, channel_vesta_id, env->command_id,
+                             env->command_name, env->target,
+                             VESTA_CMD_STATUS_UNVERIFIED, "closed_for_local_command", echo_data);
+            goto cleanup;
+        }
+
+        if (!is_firetv_target(env->target)) {
+            ESP_LOGW(TAG, "Rejecting device.app.open %s: target '%s' not supported in Stage 5",
+                     env->command_id, env->target);
+            publish_response(publish_fn, channel_vesta_id, env->command_id,
+                             env->command_name, env->target,
+                             VESTA_CMD_STATUS_REJECTED, "unsupported_target_in_stage5", NULL);
+            vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+            goto cleanup;
+        }
+
+        /* Strictly require {"app": "<fixed_allowlisted_app>"} and reject any extra key */
+        bool has_app = false;
+        if (j_params != NULL) {
+            for (const cJSON *p = j_params->child; p != NULL; p = p->next) {
+                if (!p->string || strcmp(p->string, "app") != 0) {
+                    ESP_LOGW(TAG, "Rejecting device.app.open %s: unexpected param key",
+                             env->command_id);
+                    publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                     env->command_name, env->target,
+                                     VESTA_CMD_STATUS_REJECTED, "unexpected_params", NULL);
+                    vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                    goto cleanup;
+                }
+                if (!cJSON_IsString(p) || !vesta_firetv_parse_app(p->valuestring, &firetv_app)) {
+                    ESP_LOGW(TAG, "Rejecting device.app.open %s: unsupported app",
+                             env->command_id);
+                    publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                     env->command_name, env->target,
+                                     VESTA_CMD_STATUS_REJECTED, "unsupported_app", NULL);
+                    vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                    goto cleanup;
+                }
+                has_app = true;
+            }
+        }
+        if (!has_app) {
+            ESP_LOGW(TAG, "Rejecting device.app.open %s: missing required 'app' param",
+                     env->command_id);
+            publish_response(publish_fn, channel_vesta_id, env->command_id,
+                             env->command_name, env->target,
+                             VESTA_CMD_STATUS_REJECTED, "missing_app_param", NULL);
+            vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+            goto cleanup;
+        }
+    } else if (env->command_type == VESTA_CMD_DEVICE_MEDIA) {
+        if (is_echo_dot_target(env->target)) {
+            ESP_LOGW(TAG, "Refusing device.media %s for Echo Dot: closed for local control",
+                     env->command_id);
+            cJSON *echo_data = cJSON_CreateObject();
+            if (echo_data) {
+                cJSON_AddStringToObject(echo_data, "device", "Echo Dot");
+                cJSON_AddStringToObject(echo_data, "state", "closed_for_local_command");
+                cJSON_AddStringToObject(echo_data, "local_control", "closed");
+            }
+            publish_response(publish_fn, channel_vesta_id, env->command_id,
+                             env->command_name, env->target,
+                             VESTA_CMD_STATUS_UNVERIFIED, "closed_for_local_command", echo_data);
+            goto cleanup;
+        }
+
+        if (!is_chromecast_target(env->target)) {
+            ESP_LOGW(TAG, "Rejecting device.media %s: target '%s' not supported in Stage 6",
+                     env->command_id, env->target);
+            publish_response(publish_fn, channel_vesta_id, env->command_id,
+                             env->command_name, env->target,
+                             VESTA_CMD_STATUS_REJECTED, "unsupported_target_in_stage6", NULL);
+            vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+            goto cleanup;
+        }
+
+        /* Strictly allow {"action": "play"|"stop", optional "media": "<fixed_catalog_id>"} */
+        bool has_action = false;
+        bool has_media = false;
+        if (j_params != NULL) {
+            for (const cJSON *p = j_params->child; p != NULL; p = p->next) {
+                if (!p->string) {
+                    publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                     env->command_name, env->target,
+                                     VESTA_CMD_STATUS_REJECTED, "unexpected_params", NULL);
+                    vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                    goto cleanup;
+                }
+                if (strcmp(p->string, "action") == 0) {
+                    if (!cJSON_IsString(p) || !vesta_cast_parse_action(p->valuestring, &cast_action)) {
+                        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                         env->command_name, env->target,
+                                         VESTA_CMD_STATUS_REJECTED, "unsupported_action", NULL);
+                        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                        goto cleanup;
+                    }
+                    has_action = true;
+                } else if (strcmp(p->string, "media") == 0) {
+                    if (!cJSON_IsString(p) || !vesta_cast_parse_media(p->valuestring, &cast_media)) {
+                        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                         env->command_name, env->target,
+                                         VESTA_CMD_STATUS_REJECTED, "unsupported_media", NULL);
+                        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                        goto cleanup;
+                    }
+                    has_media = true;
+                } else {
+                    publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                     env->command_name, env->target,
+                                     VESTA_CMD_STATUS_REJECTED, "unexpected_params", NULL);
+                    vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                    goto cleanup;
+                }
+            }
+        }
+        if (!has_action) {
+            publish_response(publish_fn, channel_vesta_id, env->command_id,
+                             env->command_name, env->target,
+                             VESTA_CMD_STATUS_REJECTED, "missing_action_param", NULL);
+            vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+            goto cleanup;
+        }
+        if (cast_action == VESTA_CAST_ACTION_STOP && has_media) {
+            publish_response(publish_fn, channel_vesta_id, env->command_id,
+                             env->command_name, env->target,
+                             VESTA_CMD_STATUS_REJECTED, "unexpected_params", NULL);
+            vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+            goto cleanup;
         }
     }
 
@@ -951,7 +1330,15 @@ static void process_command_job(const vesta_cmd_job_t *job)
         execute_device_presence(env, channel_vesta_id, start_us, &final_status, &final_reason, &resp_data);
     } else if (env->command_type == VESTA_CMD_DEVICE_WAKE ||
                env->command_type == VESTA_CMD_DEVICE_POWER_ON) {
-        execute_firetv_command(env, firetv_action, start_us, &final_status, &final_reason, &resp_data);
+        if (is_xbox_target(env->target)) {
+            execute_xbox_wake(env, start_us, &final_status, &final_reason, &resp_data);
+        } else {
+            execute_firetv_command(env, firetv_action, start_us, &final_status, &final_reason, &resp_data);
+        }
+    } else if (env->command_type == VESTA_CMD_DEVICE_APP_OPEN) {
+        execute_firetv_app_open(env, firetv_app, start_us, &final_status, &final_reason, &resp_data);
+    } else if (env->command_type == VESTA_CMD_DEVICE_MEDIA) {
+        execute_chromecast_media(env, cast_action, cast_media, start_us, &final_status, &final_reason, &resp_data);
     }
 
     vesta_dedup_complete(env->command_id, (uint8_t)final_status, (int64_t)time(NULL));
