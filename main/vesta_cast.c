@@ -1,5 +1,6 @@
 #include "vesta_cast.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -38,6 +39,7 @@ typedef struct {
     const char *title;
     const char *content_url;
     const char *content_type;
+    vesta_cast_media_type_t media_type;
 } vesta_cast_media_spec_t;
 
 static const vesta_cast_media_spec_t s_cast_catalog[] = {
@@ -47,6 +49,7 @@ static const vesta_cast_media_spec_t s_cast_catalog[] = {
         .title = "Big Buck Bunny (Vesta Demo)",
         .content_url = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
         .content_type = "video/mp4",
+        .media_type = VESTA_CAST_MEDIA_TYPE_VIDEO,
     },
     {
         .media = VESTA_CAST_MEDIA_DEMO_SHORT,
@@ -54,6 +57,7 @@ static const vesta_cast_media_spec_t s_cast_catalog[] = {
         .title = "For Bigger Blazes (Vesta Demo)",
         .content_url = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4",
         .content_type = "video/mp4",
+        .media_type = VESTA_CAST_MEDIA_TYPE_VIDEO,
     },
     {
         .media = VESTA_CAST_MEDIA_DEMO_AUDIO,
@@ -61,6 +65,7 @@ static const vesta_cast_media_spec_t s_cast_catalog[] = {
         .title = "Som Demo (Vesta)",
         .content_url = "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3",
         .content_type = "audio/mpeg",
+        .media_type = VESTA_CAST_MEDIA_TYPE_AUDIO,
     },
 };
 
@@ -103,6 +108,56 @@ const char *vesta_cast_media_to_id(vesta_cast_media_t media)
 const char *vesta_cast_media_to_title(vesta_cast_media_t media)
 {
     return get_media_spec(media)->title;
+}
+
+const char *vesta_cast_media_to_type_str(vesta_cast_media_t media)
+{
+    return (get_media_spec(media)->media_type == VESTA_CAST_MEDIA_TYPE_AUDIO) ? "audio" : "video";
+}
+
+const char *vesta_cast_media_to_mime(vesta_cast_media_t media)
+{
+    return get_media_spec(media)->content_type;
+}
+
+const char *vesta_cast_stream_type_to_str(vesta_cast_stream_type_t st)
+{
+    return (st == VESTA_CAST_STREAM_LIVE) ? "live" : "buffered";
+}
+
+void vesta_cast_init_default_item(vesta_cast_media_t media, vesta_cast_resolved_item_t *out_item)
+{
+    if (!out_item) return;
+    memset(out_item, 0, sizeof(*out_item));
+    const vesta_cast_media_spec_t *spec = get_media_spec(media);
+    out_item->has_item_id = false;
+    out_item->catalog_media = spec->media;
+    out_item->media_type = spec->media_type;
+    out_item->stream_type = VESTA_CAST_STREAM_BUFFERED;
+    strlcpy(out_item->title, spec->title, sizeof(out_item->title));
+}
+
+void vesta_cast_sanitize_title(const char *raw, const char *fallback, char *out, size_t out_len)
+{
+    if (!out || out_len == 0) return;
+    if (!raw || raw[0] == '\0' || strstr(raw, "://") != NULL) {
+        strlcpy(out, fallback ? fallback : "Vesta Media", out_len);
+        return;
+    }
+    size_t di = 0;
+    for (size_t si = 0; raw[si] != '\0' && di + 1 < out_len; si++) {
+        unsigned char c = (unsigned char)raw[si];
+        if (c >= 0x20 && c <= 0x7E && c != '"' && c != '\\' && c != '<' && c != '>') {
+            out[di++] = (char)c;
+        }
+    }
+    out[di] = '\0';
+    while (di > 0 && isspace((unsigned char)out[di - 1])) {
+        out[--di] = '\0';
+    }
+    if (di == 0) {
+        strlcpy(out, fallback ? fallback : "Vesta Media", out_len);
+    }
 }
 
 bool vesta_cast_parse_media(const char *str, vesta_cast_media_t *out_media)
@@ -520,7 +575,7 @@ static void handle_heartbeat_if_ping(mbedtls_ssl_context *ssl, const cast_rx_msg
 
 void vesta_cast_execute(uint32_t target_ipv4_net,
                         vesta_cast_action_t action,
-                        vesta_cast_media_t media,
+                        const vesta_cast_resolved_item_t *item,
                         int64_t deadline_us,
                         vesta_cast_exec_report_t *out_report)
 {
@@ -662,8 +717,13 @@ void vesta_cast_execute(uint32_t target_ipv4_net,
         goto cleanup;
     }
 
-    /* 3B. PLAY action from fixed flash catalog */
-    const vesta_cast_media_spec_t *spec = get_media_spec(media);
+    /* 3B. PLAY action from fixed flash catalog + typed owner metadata */
+    vesta_cast_resolved_item_t fallback_item;
+    if (!item) {
+        vesta_cast_init_default_item(VESTA_CAST_MEDIA_DEMO_AUDIO, &fallback_item);
+        item = &fallback_item;
+    }
+    const vesta_cast_media_spec_t *spec = get_media_spec(item->catalog_media);
     char transport_id[64] = {0};
 
     if (active_session && strcmp(rinfo.app_id, CAST_DEFAULT_RECEIVER_ID) == 0 &&
@@ -695,28 +755,47 @@ void vesta_cast_execute(uint32_t target_ipv4_net,
     if (transport_id[0] == '\0') {
         ESP_LOGW(TAG, "Chromecast Default Media Receiver did not report transportId");
         out_report->result = (rem_ms(deadline_us) <= 0) ? VESTA_CAST_RES_TIMEOUT
-                                                        : VESTA_CAST_RES_UNVERIFIED;
+                                                        : VESTA_CAST_RES_RECEIVER_FAILED;
         goto cleanup;
     }
 
-    /* Connect to Default Media Receiver session and send fixed flash LOAD */
+    /* Connect to Default Media Receiver session and build LOAD via cJSON (zero string interpolation) */
     ESP_LOGI(TAG, "Chromecast Default Media Receiver ready; sending LOAD for media=%s", spec->id);
     if (!cast_send_json(ssl, transport_id, NS_CONNECTION, "{\"type\":\"CONNECT\"}")) {
         goto cleanup;
     }
 
-    char load_json[512];
-    snprintf(load_json, sizeof(load_json),
-             "{\"type\":\"LOAD\",\"requestId\":3,\"autoplay\":true,"
-             "\"media\":{\"contentId\":\"%s\",\"contentType\":\"%s\","
-             "\"streamType\":\"BUFFERED\",\"metadata\":{\"metadataType\":0,\"title\":\"%s\"}}}",
-             spec->content_url, spec->content_type, spec->title);
-    if (!cast_send_json(ssl, transport_id, NS_MEDIA, load_json)) {
+    cJSON *load_root = cJSON_CreateObject();
+    cJSON *media_obj = load_root ? cJSON_AddObjectToObject(load_root, "media") : NULL;
+    cJSON *meta_obj = media_obj ? cJSON_AddObjectToObject(media_obj, "metadata") : NULL;
+    if (!load_root || !media_obj || !meta_obj) {
+        cJSON_Delete(load_root);
+        goto cleanup;
+    }
+    cJSON_AddStringToObject(load_root, "type", "LOAD");
+    cJSON_AddNumberToObject(load_root, "requestId", 3);
+    cJSON_AddBoolToObject(load_root, "autoplay", true);
+    cJSON_AddStringToObject(media_obj, "contentId", spec->content_url);
+    cJSON_AddStringToObject(media_obj, "contentType", spec->content_type);
+    cJSON_AddStringToObject(media_obj, "streamType",
+                            (item->stream_type == VESTA_CAST_STREAM_LIVE) ? "LIVE" : "BUFFERED");
+    cJSON_AddNumberToObject(meta_obj, "metadataType", 0);
+    cJSON_AddStringToObject(meta_obj, "title", item->title[0] ? item->title : spec->title);
+
+    char *load_json = cJSON_PrintUnformatted(load_root);
+    cJSON_Delete(load_root);
+    if (!load_json) {
+        goto cleanup;
+    }
+    bool load_sent = cast_send_json(ssl, transport_id, NS_MEDIA, load_json);
+    cJSON_free(load_json);
+    if (!load_sent) {
         goto cleanup;
     }
 
     /* 4. Honesty contract: wait for MEDIA_STATUS confirming playerState == PLAYING */
     bool playing_confirmed = false;
+    bool load_failed = false;
     char pstate[24] = {0};
 
     for (int i = 0; i < 16 && rem_ms(deadline_us) > 250; i++) {
@@ -725,6 +804,7 @@ void vesta_cast_execute(uint32_t target_ipv4_net,
         if (strcmp(rx->ns, NS_MEDIA) == 0) {
             if (strstr(rx->payload, "\"LOAD_FAILED\"") != NULL ||
                 strstr(rx->payload, "\"INVALID_REQUEST\"") != NULL) {
+                load_failed = true;
                 strlcpy(out_report->final_state, "load_failed", sizeof(out_report->final_state));
                 break;
             }
@@ -746,6 +826,9 @@ void vesta_cast_execute(uint32_t target_ipv4_net,
         out_report->state_confirmed = true;
         out_report->result = VESTA_CAST_RES_CONFIRMED;
         ESP_LOGI(TAG, "Chromecast playback confirmed (media=%s, state=playing)", spec->id);
+    } else if (load_failed) {
+        out_report->result = VESTA_CAST_RES_LOAD_FAILED;
+        ESP_LOGW(TAG, "Chromecast rejected LOAD (media=%s, state=load_failed)", spec->id);
     } else if (rem_ms(deadline_us) <= 0) {
         out_report->result = VESTA_CAST_RES_TIMEOUT;
     } else {

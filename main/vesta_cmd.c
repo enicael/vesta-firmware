@@ -537,7 +537,7 @@ static void execute_xbox_wake(const vesta_cmd_envelope_t *env,
 
 static void execute_chromecast_media(const vesta_cmd_envelope_t *env,
                                      vesta_cast_action_t action,
-                                     vesta_cast_media_t media,
+                                     const vesta_cast_resolved_item_t *item,
                                      int64_t start_us,
                                      vesta_cmd_status_t *out_status,
                                      const char **out_reason,
@@ -563,9 +563,14 @@ static void execute_chromecast_media(const vesta_cmd_envelope_t *env,
     cJSON_AddStringToObject(data, "device", "Sala de estar");
     cJSON_AddStringToObject(data, "type", "media_player");
     cJSON_AddStringToObject(data, "action", vesta_cast_action_to_str(action));
-    if (action == VESTA_CAST_ACTION_PLAY) {
-        cJSON_AddStringToObject(data, "media", vesta_cast_media_to_id(media));
-        cJSON_AddStringToObject(data, "media_title", vesta_cast_media_to_title(media));
+    if (action == VESTA_CAST_ACTION_PLAY && item) {
+        if (item->has_item_id) {
+            cJSON_AddStringToObject(data, "item_id", item->item_id);
+        }
+        cJSON_AddStringToObject(data, "media", vesta_cast_media_to_id(item->catalog_media));
+        cJSON_AddStringToObject(data, "media_title", item->title);
+        cJSON_AddStringToObject(data, "media_type", vesta_cast_media_to_type_str(item->catalog_media));
+        cJSON_AddStringToObject(data, "stream_type", vesta_cast_stream_type_to_str(item->stream_type));
     }
 
     if (!located || cast_ip == 0) {
@@ -584,7 +589,7 @@ static void execute_chromecast_media(const vesta_cmd_envelope_t *env,
     }
 
     vesta_cast_exec_report_t report = {0};
-    vesta_cast_execute(cast_ip, action, media, deadline_us, &report);
+    vesta_cast_execute(cast_ip, action, item, deadline_us, &report);
 
     cJSON_AddStringToObject(data, "initial_state", report.initial_state);
     cJSON_AddBoolToObject(data, "state_confirmed", report.state_confirmed);
@@ -600,6 +605,12 @@ static void execute_chromecast_media(const vesta_cmd_envelope_t *env,
     } else if (report.result == VESTA_CAST_RES_UNREACHABLE) {
         *out_status = VESTA_CMD_STATUS_FAILED;
         *out_reason = "chromecast_unreachable";
+    } else if (report.result == VESTA_CAST_RES_LOAD_FAILED) {
+        *out_status = VESTA_CMD_STATUS_FAILED;
+        *out_reason = "media_load_failed";
+    } else if (report.result == VESTA_CAST_RES_RECEIVER_FAILED) {
+        *out_status = VESTA_CMD_STATUS_UNVERIFIED;
+        *out_reason = "receiver_launch_failed";
     } else if (report.result == VESTA_CAST_RES_UNVERIFIED) {
         *out_status = VESTA_CMD_STATUS_UNVERIFIED;
         *out_reason = (action == VESTA_CAST_ACTION_STOP)
@@ -1043,7 +1054,8 @@ static void process_command_job(const vesta_cmd_job_t *job)
     vesta_firetv_action_t firetv_action = VESTA_FIRETV_ACTION_WAKE;
     vesta_firetv_app_t firetv_app = VESTA_FIRETV_APP_PRIME_VIDEO;
     vesta_cast_action_t cast_action = VESTA_CAST_ACTION_PLAY;
-    vesta_cast_media_t cast_media = VESTA_CAST_MEDIA_DEMO_VIDEO;
+    vesta_cast_resolved_item_t cast_item;
+    vesta_cast_init_default_item(VESTA_CAST_MEDIA_DEMO_AUDIO, &cast_item);
 
     if (env->command_type == VESTA_CMD_SYSTEM_STATUS) {
         if (strcmp(env->target, "self") != 0 && strcmp(env->target, channel_vesta_id) != 0) {
@@ -1237,9 +1249,20 @@ static void process_command_job(const vesta_cmd_job_t *job)
             goto cleanup;
         }
 
-        /* Strictly allow {"action": "play"|"stop", optional "media": "<fixed_catalog_id>"} */
+        /*
+         * Strictly allow:
+         * - {"action": "stop"}
+         * - {"action": "play"} (defaults to demo-audio from flash catalog)
+         * - {"action": "play", "media": "<fixed_catalog_id>"}
+         * - {"action": "play", "item": {item_id, title, media_type, source_kind, catalog_id, [mime_type], [stream_type]}}
+         * Reject any unknown key (including any free url/uri).
+         */
         bool has_action = false;
         bool has_media = false;
+        bool has_item = false;
+        const cJSON *j_item_obj = NULL;
+        vesta_cast_media_t legacy_media = VESTA_CAST_MEDIA_DEMO_AUDIO;
+
         if (j_params != NULL) {
             for (const cJSON *p = j_params->child; p != NULL; p = p->next) {
                 if (!p->string) {
@@ -1259,7 +1282,7 @@ static void process_command_job(const vesta_cmd_job_t *job)
                     }
                     has_action = true;
                 } else if (strcmp(p->string, "media") == 0) {
-                    if (!cJSON_IsString(p) || !vesta_cast_parse_media(p->valuestring, &cast_media)) {
+                    if (!cJSON_IsString(p) || !vesta_cast_parse_media(p->valuestring, &legacy_media)) {
                         publish_response(publish_fn, channel_vesta_id, env->command_id,
                                          env->command_name, env->target,
                                          VESTA_CMD_STATUS_REJECTED, "unsupported_media", NULL);
@@ -1267,6 +1290,16 @@ static void process_command_job(const vesta_cmd_job_t *job)
                         goto cleanup;
                     }
                     has_media = true;
+                } else if (strcmp(p->string, "item") == 0) {
+                    if (!cJSON_IsObject(p)) {
+                        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                         env->command_name, env->target,
+                                         VESTA_CMD_STATUS_REJECTED, "invalid_media_item", NULL);
+                        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                        goto cleanup;
+                    }
+                    has_item = true;
+                    j_item_obj = p;
                 } else {
                     publish_response(publish_fn, channel_vesta_id, env->command_id,
                                      env->command_name, env->target,
@@ -1283,12 +1316,153 @@ static void process_command_job(const vesta_cmd_job_t *job)
             vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
             goto cleanup;
         }
-        if (cast_action == VESTA_CAST_ACTION_STOP && has_media) {
+        if (cast_action == VESTA_CAST_ACTION_STOP && (has_media || has_item)) {
             publish_response(publish_fn, channel_vesta_id, env->command_id,
                              env->command_name, env->target,
                              VESTA_CMD_STATUS_REJECTED, "unexpected_params", NULL);
             vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
             goto cleanup;
+        }
+        if (has_media && has_item) {
+            publish_response(publish_fn, channel_vesta_id, env->command_id,
+                             env->command_name, env->target,
+                             VESTA_CMD_STATUS_REJECTED, "unexpected_params", NULL);
+            vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+            goto cleanup;
+        }
+
+        if (has_media) {
+            vesta_cast_init_default_item(legacy_media, &cast_item);
+        } else if (has_item && j_item_obj) {
+            /* Validate strict typed media library item (zero free URLs) */
+            bool f_id = false, f_title = false, f_mtype = false, f_skind = false, f_cid = false;
+            const char *req_mtype = NULL;
+            const char *req_mime = NULL;
+            const char *req_title = NULL;
+            vesta_cast_media_t resolved_media = VESTA_CAST_MEDIA_DEMO_AUDIO;
+            vesta_cast_stream_type_t resolved_stream = VESTA_CAST_STREAM_BUFFERED;
+            char resolved_item_id[65] = {0};
+
+            for (const cJSON *f = j_item_obj->child; f != NULL; f = f->next) {
+                if (!f->string) {
+                    publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                     env->command_name, env->target,
+                                     VESTA_CMD_STATUS_REJECTED, "unexpected_params", NULL);
+                    vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                    goto cleanup;
+                }
+                if (strcmp(f->string, "item_id") == 0) {
+                    if (!cJSON_IsString(f) || !is_valid_id_string(f->valuestring, 64)) {
+                        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                         env->command_name, env->target,
+                                         VESTA_CMD_STATUS_REJECTED, "invalid_media_item", NULL);
+                        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                        goto cleanup;
+                    }
+                    strlcpy(resolved_item_id, f->valuestring, sizeof(resolved_item_id));
+                    f_id = true;
+                } else if (strcmp(f->string, "title") == 0) {
+                    if (!cJSON_IsString(f) || f->valuestring[0] == '\0' ||
+                        strlen(f->valuestring) > 64) {
+                        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                         env->command_name, env->target,
+                                         VESTA_CMD_STATUS_REJECTED, "invalid_media_item", NULL);
+                        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                        goto cleanup;
+                    }
+                    req_title = f->valuestring;
+                    f_title = true;
+                } else if (strcmp(f->string, "media_type") == 0) {
+                    if (!cJSON_IsString(f) ||
+                        (strcasecmp(f->valuestring, "audio") != 0 &&
+                         strcasecmp(f->valuestring, "video") != 0)) {
+                        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                         env->command_name, env->target,
+                                         VESTA_CMD_STATUS_REJECTED, "invalid_media_item", NULL);
+                        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                        goto cleanup;
+                    }
+                    req_mtype = f->valuestring;
+                    f_mtype = true;
+                } else if (strcmp(f->string, "source_kind") == 0) {
+                    if (!cJSON_IsString(f) || strcasecmp(f->valuestring, "catalog") != 0) {
+                        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                         env->command_name, env->target,
+                                         VESTA_CMD_STATUS_REJECTED, "unsupported_source_kind", NULL);
+                        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                        goto cleanup;
+                    }
+                    f_skind = true;
+                } else if (strcmp(f->string, "catalog_id") == 0) {
+                    if (!cJSON_IsString(f) || !vesta_cast_parse_media(f->valuestring, &resolved_media)) {
+                        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                         env->command_name, env->target,
+                                         VESTA_CMD_STATUS_REJECTED, "unsupported_catalog_id", NULL);
+                        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                        goto cleanup;
+                    }
+                    f_cid = true;
+                } else if (strcmp(f->string, "mime_type") == 0) {
+                    if (!cJSON_IsString(f) || f->valuestring[0] == '\0') {
+                        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                         env->command_name, env->target,
+                                         VESTA_CMD_STATUS_REJECTED, "invalid_media_item", NULL);
+                        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                        goto cleanup;
+                    }
+                    req_mime = f->valuestring;
+                } else if (strcmp(f->string, "stream_type") == 0) {
+                    if (!cJSON_IsString(f)) {
+                        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                         env->command_name, env->target,
+                                         VESTA_CMD_STATUS_REJECTED, "invalid_media_item", NULL);
+                        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                        goto cleanup;
+                    }
+                    if (strcasecmp(f->valuestring, "buffered") == 0) {
+                        resolved_stream = VESTA_CAST_STREAM_BUFFERED;
+                    } else if (strcasecmp(f->valuestring, "live") == 0) {
+                        resolved_stream = VESTA_CAST_STREAM_LIVE;
+                    } else {
+                        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                         env->command_name, env->target,
+                                         VESTA_CMD_STATUS_REJECTED, "invalid_media_item", NULL);
+                        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                        goto cleanup;
+                    }
+                } else {
+                    /* Reject any extra field (such as url, uri, href, src, cmd) */
+                    publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                     env->command_name, env->target,
+                                     VESTA_CMD_STATUS_REJECTED, "unexpected_params", NULL);
+                    vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                    goto cleanup;
+                }
+            }
+
+            if (!f_id || !f_title || !f_mtype || !f_skind || !f_cid) {
+                publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                 env->command_name, env->target,
+                                 VESTA_CMD_STATUS_REJECTED, "invalid_media_item", NULL);
+                vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                goto cleanup;
+            }
+
+            if (strcasecmp(req_mtype, vesta_cast_media_to_type_str(resolved_media)) != 0 ||
+                (req_mime && strcasecmp(req_mime, vesta_cast_media_to_mime(resolved_media)) != 0)) {
+                publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                 env->command_name, env->target,
+                                 VESTA_CMD_STATUS_REJECTED, "media_type_mismatch", NULL);
+                vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                goto cleanup;
+            }
+
+            vesta_cast_init_default_item(resolved_media, &cast_item);
+            cast_item.has_item_id = true;
+            strlcpy(cast_item.item_id, resolved_item_id, sizeof(cast_item.item_id));
+            cast_item.stream_type = resolved_stream;
+            vesta_cast_sanitize_title(req_title, vesta_cast_media_to_title(resolved_media),
+                                      cast_item.title, sizeof(cast_item.title));
         }
     }
 
@@ -1338,7 +1512,7 @@ static void process_command_job(const vesta_cmd_job_t *job)
     } else if (env->command_type == VESTA_CMD_DEVICE_APP_OPEN) {
         execute_firetv_app_open(env, firetv_app, start_us, &final_status, &final_reason, &resp_data);
     } else if (env->command_type == VESTA_CMD_DEVICE_MEDIA) {
-        execute_chromecast_media(env, cast_action, cast_media, start_us, &final_status, &final_reason, &resp_data);
+        execute_chromecast_media(env, cast_action, &cast_item, start_us, &final_status, &final_reason, &resp_data);
     }
 
     vesta_dedup_complete(env->command_id, (uint8_t)final_status, (int64_t)time(NULL));
