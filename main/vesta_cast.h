@@ -26,6 +26,14 @@ typedef enum {
     VESTA_CAST_MEDIA_DEMO_AUDIO,
 } vesta_cast_media_t;
 
+#define VESTA_CAST_MAX_URL_LEN  512
+#define VESTA_CAST_MAX_MIME_LEN 48
+
+typedef enum {
+    VESTA_CAST_SOURCE_CATALOG = 0,
+    VESTA_CAST_SOURCE_OWNER_LIBRARY,
+} vesta_cast_source_kind_t;
+
 typedef enum {
     VESTA_CAST_STREAM_BUFFERED = 0,
     VESTA_CAST_STREAM_LIVE,
@@ -36,17 +44,30 @@ typedef enum {
     VESTA_CAST_MEDIA_TYPE_VIDEO,
 } vesta_cast_media_type_t;
 
+typedef enum {
+    VESTA_CAST_URL_OK = 0,
+    VESTA_CAST_URL_INVALID_FORMAT,
+    VESTA_CAST_URL_INSECURE_SCHEME,
+    VESTA_CAST_URL_EMBEDDED_CREDENTIALS,
+    VESTA_CAST_URL_PRIVATE_OR_LOCAL_HOST,
+} vesta_cast_url_err_t;
+
 /**
  * Typed media item resolved by the gateway from the owner's library.
- * Always bound to a fixed flash catalog entry (no free URLs or arbitrary addresses).
+ * Supports either a fixed flash catalog entry (source_kind="catalog") or a
+ * strictly validated public HTTPS media URL (source_kind="owner_library").
+ * media_url is NEVER logged or returned in MQTT responses.
  */
 typedef struct {
     bool has_item_id;
     char item_id[65];
     char title[65];
+    vesta_cast_source_kind_t source_kind;
     vesta_cast_media_t catalog_media;
     vesta_cast_media_type_t media_type;
     vesta_cast_stream_type_t stream_type;
+    char mime_type[VESTA_CAST_MAX_MIME_LEN];
+    char media_url[VESTA_CAST_MAX_URL_LEN];
 } vesta_cast_resolved_item_t;
 
 typedef enum {
@@ -54,6 +75,7 @@ typedef enum {
     VESTA_CAST_RES_UNREACHABLE,
     VESTA_CAST_RES_RECEIVER_FAILED,
     VESTA_CAST_RES_LOAD_FAILED,
+    VESTA_CAST_RES_PRIVATE_HOST_BLOCKED,
     VESTA_CAST_RES_UNVERIFIED,
     VESTA_CAST_RES_TIMEOUT,
     VESTA_CAST_RES_ERROR,
@@ -74,7 +96,10 @@ const char *vesta_cast_media_to_title(vesta_cast_media_t media);
 const char *vesta_cast_media_to_type_str(vesta_cast_media_t media);
 const char *vesta_cast_media_to_mime(vesta_cast_media_t media);
 const char *vesta_cast_stream_type_to_str(vesta_cast_stream_type_t st);
+const char *vesta_cast_media_type_to_str(vesta_cast_media_type_t mt);
 bool vesta_cast_parse_media(const char *str, vesta_cast_media_t *out_media);
+bool vesta_cast_is_allowed_mime(vesta_cast_media_type_t media_type, const char *mime);
+vesta_cast_url_err_t vesta_cast_validate_public_https_url(const char *url);
 void vesta_cast_init_default_item(vesta_cast_media_t media, vesta_cast_resolved_item_t *out_item);
 void vesta_cast_sanitize_title(const char *raw, const char *fallback, char *out, size_t out_len);
 

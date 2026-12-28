@@ -9,10 +9,12 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netdb.h>
 #include "cJSON.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
+#include "mbedtls/platform_util.h"
 #include "mbedtls/ssl.h"
 
 static const char *TAG = "vesta_cast";
@@ -125,15 +127,240 @@ const char *vesta_cast_stream_type_to_str(vesta_cast_stream_type_t st)
     return (st == VESTA_CAST_STREAM_LIVE) ? "live" : "buffered";
 }
 
+const char *vesta_cast_media_type_to_str(vesta_cast_media_type_t mt)
+{
+    return (mt == VESTA_CAST_MEDIA_TYPE_AUDIO) ? "audio" : "video";
+}
+
+bool vesta_cast_is_allowed_mime(vesta_cast_media_type_t media_type, const char *mime)
+{
+    if (!mime || mime[0] == '\0') {
+        return false;
+    }
+    if (media_type == VESTA_CAST_MEDIA_TYPE_AUDIO) {
+        return strcasecmp(mime, "audio/mpeg") == 0 ||
+               strcasecmp(mime, "audio/mp4") == 0 ||
+               strcasecmp(mime, "audio/aac") == 0 ||
+               strcasecmp(mime, "audio/ogg") == 0 ||
+               strcasecmp(mime, "audio/wav") == 0 ||
+               strcasecmp(mime, "audio/flac") == 0 ||
+               strcasecmp(mime, "audio/webm") == 0;
+    }
+    return strcasecmp(mime, "video/mp4") == 0 ||
+           strcasecmp(mime, "video/webm") == 0 ||
+           strcasecmp(mime, "application/x-mpegURL") == 0 ||
+           strcasecmp(mime, "application/vnd.apple.mpegurl") == 0 ||
+           strcasecmp(mime, "application/dash+xml") == 0;
+}
+
+static bool is_private_or_reserved_ipv4(uint32_t ip_host_order)
+{
+    uint8_t a = (uint8_t)((ip_host_order >> 24) & 0xFFU);
+    uint8_t b = (uint8_t)((ip_host_order >> 16) & 0xFFU);
+    uint8_t c = (uint8_t)((ip_host_order >> 8) & 0xFFU);
+
+    if (a == 0) return true;                                  /* 0.0.0.0/8 */
+    if (a == 10) return true;                                 /* 10.0.0.0/8 */
+    if (a == 100 && (b >= 64 && b <= 127)) return true;       /* 100.64.0.0/10 CGNAT */
+    if (a == 127) return true;                                /* 127.0.0.0/8 loopback */
+    if (a == 169 && b == 254) return true;                    /* 169.254.0.0/16 link-local */
+    if (a == 172 && (b >= 16 && b <= 31)) return true;        /* 172.16.0.0/12 private */
+    if (a == 192 && b == 0 && (c == 0 || c == 2)) return true;/* 192.0.0.0/24, 192.0.2.0/24 */
+    if (a == 192 && b == 168) return true;                    /* 192.168.0.0/16 private */
+    if (a == 198 && (b == 18 || b == 19)) return true;        /* 198.18.0.0/15 benchmark */
+    if (a == 198 && b == 51 && c == 100) return true;         /* 198.51.100.0/24 TEST-NET-2 */
+    if (a == 203 && b == 0 && c == 113) return true;          /* 203.0.113.0/24 TEST-NET-3 */
+    if (a >= 224) return true;                                /* 224.0.0.0/4 multicast + 240/4 reserved */
+    return false;
+}
+
+static bool has_suffix_ci(const char *s, const char *suffix)
+{
+    size_t slen = strlen(s);
+    size_t suflen = strlen(suffix);
+    if (slen < suflen) return false;
+    return strcasecmp(s + slen - suflen, suffix) == 0;
+}
+
+static bool parse_strict_ipv4(const char *host, uint32_t *out_ip_host)
+{
+    unsigned int parts[4] = {0};
+    int idx = 0;
+    const char *p = host;
+    while (*p != '\0') {
+        if (idx >= 4 || !isdigit((unsigned char)*p)) return false;
+        /* Reject leading zero octets (octal evasion) */
+        if (*p == '0' && isdigit((unsigned char)p[1])) return false;
+        unsigned int val = 0;
+        int digits = 0;
+        while (isdigit((unsigned char)*p)) {
+            val = val * 10U + (unsigned int)(*p - '0');
+            if (val > 255U) return false;
+            p++;
+            digits++;
+        }
+        if (digits == 0) return false;
+        parts[idx++] = val;
+        if (*p == '.') {
+            p++;
+            if (*p == '\0') return false;
+        } else if (*p != '\0') {
+            return false;
+        }
+    }
+    if (idx != 4) return false;
+    *out_ip_host = (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3];
+    return true;
+}
+
+static bool extract_url_host(const char *url, char *out_host, size_t out_len, int *out_port)
+{
+    if (!url || strncasecmp(url, "https://", 8) != 0) return false;
+    const char *auth = url + 8;
+    const char *auth_end = auth;
+    while (*auth_end != '\0' && *auth_end != '/' && *auth_end != '?' && *auth_end != '#') {
+        auth_end++;
+    }
+    size_t auth_len = (size_t)(auth_end - auth);
+    if (auth_len == 0 || auth_len >= out_len) return false;
+
+    const char *colon = memchr(auth, ':', auth_len);
+    size_t host_len = colon ? (size_t)(colon - auth) : auth_len;
+    if (host_len == 0 || host_len >= out_len) return false;
+
+    memcpy(out_host, auth, host_len);
+    out_host[host_len] = '\0';
+
+    if (out_port) *out_port = 443;
+    if (colon) {
+        const char *port_str = colon + 1;
+        size_t port_len = (size_t)(auth_end - port_str);
+        if (port_len == 0 || port_len > 5) return false;
+        int port_val = 0;
+        for (size_t i = 0; i < port_len; i++) {
+            if (!isdigit((unsigned char)port_str[i])) return false;
+            port_val = port_val * 10 + (port_str[i] - '0');
+        }
+        if (port_val != 443 && port_val != 8443) return false;
+        if (out_port) *out_port = port_val;
+    }
+    return true;
+}
+
+vesta_cast_url_err_t vesta_cast_validate_public_https_url(const char *url)
+{
+    if (!url || url[0] == '\0') {
+        return VESTA_CAST_URL_INVALID_FORMAT;
+    }
+    size_t len = strlen(url);
+    if (len >= VESTA_CAST_MAX_URL_LEN) {
+        return VESTA_CAST_URL_INVALID_FORMAT;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)url[i];
+        if (c <= 0x20 || c >= 0x7F || c == '"' || c == '\'' || c == '<' || c == '>' ||
+            c == '\\' || c == '`') {
+            return VESTA_CAST_URL_INVALID_FORMAT;
+        }
+    }
+    if (strncasecmp(url, "https://", 8) != 0) {
+        return VESTA_CAST_URL_INSECURE_SCHEME;
+    }
+
+    const char *auth = url + 8;
+    const char *auth_end = auth;
+    while (*auth_end != '\0' && *auth_end != '/' && *auth_end != '?' && *auth_end != '#') {
+        if (*auth_end == '@') {
+            return VESTA_CAST_URL_EMBEDDED_CREDENTIALS;
+        }
+        auth_end++;
+    }
+    if (auth == auth_end || *auth == '[') {
+        return (*auth == '[') ? VESTA_CAST_URL_PRIVATE_OR_LOCAL_HOST
+                              : VESTA_CAST_URL_INVALID_FORMAT;
+    }
+
+    char host[128] = {0};
+    int port = 443;
+    if (!extract_url_host(url, host, sizeof(host), &port)) {
+        return VESTA_CAST_URL_INVALID_FORMAT;
+    }
+
+    /* Reject single-label hostnames (localhost, router, nas) and local/private TLDs */
+    if (strchr(host, '.') == NULL ||
+        strcasecmp(host, "localhost") == 0 ||
+        has_suffix_ci(host, ".localhost") ||
+        has_suffix_ci(host, ".local") ||
+        has_suffix_ci(host, ".lan") ||
+        has_suffix_ci(host, ".home") ||
+        has_suffix_ci(host, ".home.arpa") ||
+        has_suffix_ci(host, ".arpa") ||
+        has_suffix_ci(host, ".internal") ||
+        has_suffix_ci(host, ".localdomain") ||
+        has_suffix_ci(host, ".corp")) {
+        return VESTA_CAST_URL_PRIVATE_OR_LOCAL_HOST;
+    }
+
+    /* Reject numeric-only/hex IP evasion and check IPv4 literals against private ranges */
+    bool all_digits_or_dots = true;
+    for (const char *p = host; *p != '\0'; p++) {
+        if (!isdigit((unsigned char)*p) && *p != '.') {
+            all_digits_or_dots = false;
+            break;
+        }
+    }
+    if (all_digits_or_dots) {
+        uint32_t ip_h = 0;
+        if (!parse_strict_ipv4(host, &ip_h)) {
+            return VESTA_CAST_URL_PRIVATE_OR_LOCAL_HOST;
+        }
+        if (is_private_or_reserved_ipv4(ip_h)) {
+            return VESTA_CAST_URL_PRIVATE_OR_LOCAL_HOST;
+        }
+    }
+
+    return VESTA_CAST_URL_OK;
+}
+
+static bool verify_url_dns_is_public(const char *url)
+{
+    char host[128] = {0};
+    if (!extract_url_host(url, host, sizeof(host), NULL)) {
+        return false;
+    }
+    struct addrinfo hints = {0};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) {
+        return false;
+    }
+    bool all_public = true;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        if (ai->ai_family == AF_INET && ai->ai_addr) {
+            const struct sockaddr_in *sin = (const struct sockaddr_in *)ai->ai_addr;
+            uint32_t ip_h = ntohl(sin->sin_addr.s_addr);
+            if (is_private_or_reserved_ipv4(ip_h)) {
+                all_public = false;
+                break;
+            }
+        }
+    }
+    freeaddrinfo(res);
+    return all_public;
+}
+
 void vesta_cast_init_default_item(vesta_cast_media_t media, vesta_cast_resolved_item_t *out_item)
 {
     if (!out_item) return;
     memset(out_item, 0, sizeof(*out_item));
     const vesta_cast_media_spec_t *spec = get_media_spec(media);
     out_item->has_item_id = false;
+    out_item->source_kind = VESTA_CAST_SOURCE_CATALOG;
     out_item->catalog_media = spec->media;
     out_item->media_type = spec->media_type;
     out_item->stream_type = VESTA_CAST_STREAM_BUFFERED;
+    strlcpy(out_item->mime_type, spec->content_type, sizeof(out_item->mime_type));
     strlcpy(out_item->title, spec->title, sizeof(out_item->title));
 }
 
@@ -590,6 +817,17 @@ void vesta_cast_execute(uint32_t target_ipv4_net,
         return;
     }
 
+    /* DNS rebinding guard for owner_library items: verify resolved IP is public before touching Chromecast */
+    if (action == VESTA_CAST_ACTION_PLAY && item &&
+        item->source_kind == VESTA_CAST_SOURCE_OWNER_LIBRARY) {
+        if (vesta_cast_validate_public_https_url(item->media_url) != VESTA_CAST_URL_OK ||
+            !verify_url_dns_is_public(item->media_url)) {
+            ESP_LOGW(TAG, "Blocked owner_library media item: host failed public DNS/HTTPS safety check");
+            out_report->result = VESTA_CAST_RES_PRIVATE_HOST_BLOCKED;
+            return;
+        }
+    }
+
     int sock = tcp_connect_cast(target_ipv4_net, deadline_us);
     if (sock < 0) {
         ESP_LOGW(TAG, "Chromecast Cast v2 port unreachable");
@@ -717,13 +955,17 @@ void vesta_cast_execute(uint32_t target_ipv4_net,
         goto cleanup;
     }
 
-    /* 3B. PLAY action from fixed flash catalog + typed owner metadata */
+    /* 3B. PLAY action from fixed flash catalog or validated public HTTPS owner_library item */
     vesta_cast_resolved_item_t fallback_item;
     if (!item) {
         vesta_cast_init_default_item(VESTA_CAST_MEDIA_DEMO_AUDIO, &fallback_item);
         item = &fallback_item;
     }
+    const bool is_owner_lib = (item->source_kind == VESTA_CAST_SOURCE_OWNER_LIBRARY);
     const vesta_cast_media_spec_t *spec = get_media_spec(item->catalog_media);
+    const char *content_url = is_owner_lib ? item->media_url : spec->content_url;
+    const char *content_mime = (is_owner_lib && item->mime_type[0]) ? item->mime_type : spec->content_type;
+    const char *log_media_id = is_owner_lib ? "owner_library" : spec->id;
     char transport_id[64] = {0};
 
     if (active_session && strcmp(rinfo.app_id, CAST_DEFAULT_RECEIVER_ID) == 0 &&
@@ -760,7 +1002,7 @@ void vesta_cast_execute(uint32_t target_ipv4_net,
     }
 
     /* Connect to Default Media Receiver session and build LOAD via cJSON (zero string interpolation) */
-    ESP_LOGI(TAG, "Chromecast Default Media Receiver ready; sending LOAD for media=%s", spec->id);
+    ESP_LOGI(TAG, "Chromecast Default Media Receiver ready; sending LOAD for media=%s", log_media_id);
     if (!cast_send_json(ssl, transport_id, NS_CONNECTION, "{\"type\":\"CONNECT\"}")) {
         goto cleanup;
     }
@@ -775,8 +1017,8 @@ void vesta_cast_execute(uint32_t target_ipv4_net,
     cJSON_AddStringToObject(load_root, "type", "LOAD");
     cJSON_AddNumberToObject(load_root, "requestId", 3);
     cJSON_AddBoolToObject(load_root, "autoplay", true);
-    cJSON_AddStringToObject(media_obj, "contentId", spec->content_url);
-    cJSON_AddStringToObject(media_obj, "contentType", spec->content_type);
+    cJSON_AddStringToObject(media_obj, "contentId", content_url);
+    cJSON_AddStringToObject(media_obj, "contentType", content_mime);
     cJSON_AddStringToObject(media_obj, "streamType",
                             (item->stream_type == VESTA_CAST_STREAM_LIVE) ? "LIVE" : "BUFFERED");
     cJSON_AddNumberToObject(meta_obj, "metadataType", 0);
@@ -788,6 +1030,7 @@ void vesta_cast_execute(uint32_t target_ipv4_net,
         goto cleanup;
     }
     bool load_sent = cast_send_json(ssl, transport_id, NS_MEDIA, load_json);
+    mbedtls_platform_zeroize(load_json, strlen(load_json));
     cJSON_free(load_json);
     if (!load_sent) {
         goto cleanup;
@@ -825,16 +1068,16 @@ void vesta_cast_execute(uint32_t target_ipv4_net,
     if (playing_confirmed) {
         out_report->state_confirmed = true;
         out_report->result = VESTA_CAST_RES_CONFIRMED;
-        ESP_LOGI(TAG, "Chromecast playback confirmed (media=%s, state=playing)", spec->id);
+        ESP_LOGI(TAG, "Chromecast playback confirmed (media=%s, state=playing)", log_media_id);
     } else if (load_failed) {
         out_report->result = VESTA_CAST_RES_LOAD_FAILED;
-        ESP_LOGW(TAG, "Chromecast rejected LOAD (media=%s, state=load_failed)", spec->id);
+        ESP_LOGW(TAG, "Chromecast rejected LOAD (media=%s, state=load_failed)", log_media_id);
     } else if (rem_ms(deadline_us) <= 0) {
         out_report->result = VESTA_CAST_RES_TIMEOUT;
     } else {
         out_report->result = VESTA_CAST_RES_UNVERIFIED;
         ESP_LOGW(TAG, "Chromecast LOAD sent (media=%s), but PLAYING not confirmed (state=%s)",
-                 spec->id, out_report->final_state);
+                 log_media_id, out_report->final_state);
     }
 
 cleanup:

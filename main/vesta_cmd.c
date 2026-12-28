@@ -14,6 +14,7 @@
 #include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_timer.h"
+#include "mbedtls/platform_util.h"
 #include "sdkconfig.h"
 #include "vesta_adb.h"
 #include "vesta_cast.h"
@@ -567,9 +568,15 @@ static void execute_chromecast_media(const vesta_cmd_envelope_t *env,
         if (item->has_item_id) {
             cJSON_AddStringToObject(data, "item_id", item->item_id);
         }
-        cJSON_AddStringToObject(data, "media", vesta_cast_media_to_id(item->catalog_media));
+        if (item->source_kind == VESTA_CAST_SOURCE_OWNER_LIBRARY) {
+            cJSON_AddStringToObject(data, "source_kind", "owner_library");
+            cJSON_AddStringToObject(data, "media_type", vesta_cast_media_type_to_str(item->media_type));
+        } else {
+            cJSON_AddStringToObject(data, "source_kind", "catalog");
+            cJSON_AddStringToObject(data, "media", vesta_cast_media_to_id(item->catalog_media));
+            cJSON_AddStringToObject(data, "media_type", vesta_cast_media_to_type_str(item->catalog_media));
+        }
         cJSON_AddStringToObject(data, "media_title", item->title);
-        cJSON_AddStringToObject(data, "media_type", vesta_cast_media_to_type_str(item->catalog_media));
         cJSON_AddStringToObject(data, "stream_type", vesta_cast_stream_type_to_str(item->stream_type));
     }
 
@@ -605,6 +612,9 @@ static void execute_chromecast_media(const vesta_cmd_envelope_t *env,
     } else if (report.result == VESTA_CAST_RES_UNREACHABLE) {
         *out_status = VESTA_CMD_STATUS_FAILED;
         *out_reason = "chromecast_unreachable";
+    } else if (report.result == VESTA_CAST_RES_PRIVATE_HOST_BLOCKED) {
+        *out_status = VESTA_CMD_STATUS_REJECTED;
+        *out_reason = "private_or_local_media_host";
     } else if (report.result == VESTA_CAST_RES_LOAD_FAILED) {
         *out_status = VESTA_CMD_STATUS_FAILED;
         *out_reason = "media_load_failed";
@@ -1334,11 +1344,19 @@ static void process_command_job(const vesta_cmd_job_t *job)
         if (has_media) {
             vesta_cast_init_default_item(legacy_media, &cast_item);
         } else if (has_item && j_item_obj) {
-            /* Validate strict typed media library item (zero free URLs) */
-            bool f_id = false, f_title = false, f_mtype = false, f_skind = false, f_cid = false;
+            /*
+             * Validate strict typed media library item:
+             * - source_kind="catalog": requires item_id, title, media_type, catalog_id, [mime_type], [stream_type]
+             * - source_kind="owner_library": requires item_id, title, media_type, media_url (public HTTPS), mime_type, [stream_type]
+             */
+            bool f_id = false, f_title = false, f_mtype = false, f_skind = false;
+            bool f_cid = false, f_url = false, f_mime = false;
+            vesta_cast_source_kind_t resolved_source = VESTA_CAST_SOURCE_CATALOG;
+            vesta_cast_media_type_t resolved_mtype = VESTA_CAST_MEDIA_TYPE_AUDIO;
             const char *req_mtype = NULL;
             const char *req_mime = NULL;
             const char *req_title = NULL;
+            const char *req_url = NULL;
             vesta_cast_media_t resolved_media = VESTA_CAST_MEDIA_DEMO_AUDIO;
             vesta_cast_stream_type_t resolved_stream = VESTA_CAST_STREAM_BUFFERED;
             char resolved_item_id[65] = {0};
@@ -1373,9 +1391,18 @@ static void process_command_job(const vesta_cmd_job_t *job)
                     req_title = f->valuestring;
                     f_title = true;
                 } else if (strcmp(f->string, "media_type") == 0) {
-                    if (!cJSON_IsString(f) ||
-                        (strcasecmp(f->valuestring, "audio") != 0 &&
-                         strcasecmp(f->valuestring, "video") != 0)) {
+                    if (!cJSON_IsString(f)) {
+                        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                         env->command_name, env->target,
+                                         VESTA_CMD_STATUS_REJECTED, "invalid_media_item", NULL);
+                        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                        goto cleanup;
+                    }
+                    if (strcasecmp(f->valuestring, "audio") == 0) {
+                        resolved_mtype = VESTA_CAST_MEDIA_TYPE_AUDIO;
+                    } else if (strcasecmp(f->valuestring, "video") == 0) {
+                        resolved_mtype = VESTA_CAST_MEDIA_TYPE_VIDEO;
+                    } else {
                         publish_response(publish_fn, channel_vesta_id, env->command_id,
                                          env->command_name, env->target,
                                          VESTA_CMD_STATUS_REJECTED, "invalid_media_item", NULL);
@@ -1385,7 +1412,18 @@ static void process_command_job(const vesta_cmd_job_t *job)
                     req_mtype = f->valuestring;
                     f_mtype = true;
                 } else if (strcmp(f->string, "source_kind") == 0) {
-                    if (!cJSON_IsString(f) || strcasecmp(f->valuestring, "catalog") != 0) {
+                    if (!cJSON_IsString(f)) {
+                        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                         env->command_name, env->target,
+                                         VESTA_CMD_STATUS_REJECTED, "unsupported_source_kind", NULL);
+                        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                        goto cleanup;
+                    }
+                    if (strcasecmp(f->valuestring, "catalog") == 0) {
+                        resolved_source = VESTA_CAST_SOURCE_CATALOG;
+                    } else if (strcasecmp(f->valuestring, "owner_library") == 0) {
+                        resolved_source = VESTA_CAST_SOURCE_OWNER_LIBRARY;
+                    } else {
                         publish_response(publish_fn, channel_vesta_id, env->command_id,
                                          env->command_name, env->target,
                                          VESTA_CMD_STATUS_REJECTED, "unsupported_source_kind", NULL);
@@ -1402,8 +1440,19 @@ static void process_command_job(const vesta_cmd_job_t *job)
                         goto cleanup;
                     }
                     f_cid = true;
-                } else if (strcmp(f->string, "mime_type") == 0) {
+                } else if (strcmp(f->string, "media_url") == 0) {
                     if (!cJSON_IsString(f) || f->valuestring[0] == '\0') {
+                        publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                         env->command_name, env->target,
+                                         VESTA_CMD_STATUS_REJECTED, "invalid_media_url", NULL);
+                        vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                        goto cleanup;
+                    }
+                    req_url = f->valuestring;
+                    f_url = true;
+                } else if (strcmp(f->string, "mime_type") == 0) {
+                    if (!cJSON_IsString(f) || f->valuestring[0] == '\0' ||
+                        strlen(f->valuestring) >= VESTA_CAST_MAX_MIME_LEN) {
                         publish_response(publish_fn, channel_vesta_id, env->command_id,
                                          env->command_name, env->target,
                                          VESTA_CMD_STATUS_REJECTED, "invalid_media_item", NULL);
@@ -1411,6 +1460,7 @@ static void process_command_job(const vesta_cmd_job_t *job)
                         goto cleanup;
                     }
                     req_mime = f->valuestring;
+                    f_mime = true;
                 } else if (strcmp(f->string, "stream_type") == 0) {
                     if (!cJSON_IsString(f)) {
                         publish_response(publish_fn, channel_vesta_id, env->command_id,
@@ -1431,7 +1481,6 @@ static void process_command_job(const vesta_cmd_job_t *job)
                         goto cleanup;
                     }
                 } else {
-                    /* Reject any extra field (such as url, uri, href, src, cmd) */
                     publish_response(publish_fn, channel_vesta_id, env->command_id,
                                      env->command_name, env->target,
                                      VESTA_CMD_STATUS_REJECTED, "unexpected_params", NULL);
@@ -1440,7 +1489,7 @@ static void process_command_job(const vesta_cmd_job_t *job)
                 }
             }
 
-            if (!f_id || !f_title || !f_mtype || !f_skind || !f_cid) {
+            if (!f_id || !f_title || !f_mtype || !f_skind) {
                 publish_response(publish_fn, channel_vesta_id, env->command_id,
                                  env->command_name, env->target,
                                  VESTA_CMD_STATUS_REJECTED, "invalid_media_item", NULL);
@@ -1448,21 +1497,72 @@ static void process_command_job(const vesta_cmd_job_t *job)
                 goto cleanup;
             }
 
-            if (strcasecmp(req_mtype, vesta_cast_media_to_type_str(resolved_media)) != 0 ||
-                (req_mime && strcasecmp(req_mime, vesta_cast_media_to_mime(resolved_media)) != 0)) {
-                publish_response(publish_fn, channel_vesta_id, env->command_id,
-                                 env->command_name, env->target,
-                                 VESTA_CMD_STATUS_REJECTED, "media_type_mismatch", NULL);
-                vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
-                goto cleanup;
-            }
+            if (resolved_source == VESTA_CAST_SOURCE_CATALOG) {
+                if (!f_cid || f_url) {
+                    publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                     env->command_name, env->target,
+                                     VESTA_CMD_STATUS_REJECTED, "invalid_media_item", NULL);
+                    vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                    goto cleanup;
+                }
+                if (strcasecmp(req_mtype, vesta_cast_media_to_type_str(resolved_media)) != 0 ||
+                    (f_mime && strcasecmp(req_mime, vesta_cast_media_to_mime(resolved_media)) != 0)) {
+                    publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                     env->command_name, env->target,
+                                     VESTA_CMD_STATUS_REJECTED, "media_type_mismatch", NULL);
+                    vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                    goto cleanup;
+                }
+                vesta_cast_init_default_item(resolved_media, &cast_item);
+                cast_item.has_item_id = true;
+                strlcpy(cast_item.item_id, resolved_item_id, sizeof(cast_item.item_id));
+                cast_item.stream_type = resolved_stream;
+                vesta_cast_sanitize_title(req_title, vesta_cast_media_to_title(resolved_media),
+                                          cast_item.title, sizeof(cast_item.title));
+            } else {
+                /* source_kind == "owner_library": requires validated public HTTPS media_url + allowed mime_type */
+                if (!f_url || !f_mime || f_cid) {
+                    publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                     env->command_name, env->target,
+                                     VESTA_CMD_STATUS_REJECTED, "invalid_media_item", NULL);
+                    vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                    goto cleanup;
+                }
+                if (!vesta_cast_is_allowed_mime(resolved_mtype, req_mime)) {
+                    publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                     env->command_name, env->target,
+                                     VESTA_CMD_STATUS_REJECTED, "media_type_mismatch", NULL);
+                    vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                    goto cleanup;
+                }
+                vesta_cast_url_err_t uerr = vesta_cast_validate_public_https_url(req_url);
+                if (uerr != VESTA_CAST_URL_OK) {
+                    const char *ureason = "invalid_media_url";
+                    if (uerr == VESTA_CAST_URL_INSECURE_SCHEME) {
+                        ureason = "insecure_media_url_scheme";
+                    } else if (uerr == VESTA_CAST_URL_EMBEDDED_CREDENTIALS) {
+                        ureason = "media_url_embedded_credentials";
+                    } else if (uerr == VESTA_CAST_URL_PRIVATE_OR_LOCAL_HOST) {
+                        ureason = "private_or_local_media_host";
+                    }
+                    publish_response(publish_fn, channel_vesta_id, env->command_id,
+                                     env->command_name, env->target,
+                                     VESTA_CMD_STATUS_REJECTED, ureason, NULL);
+                    vesta_led_pulse_state(VESTA_LED_ERROR, 1000);
+                    goto cleanup;
+                }
 
-            vesta_cast_init_default_item(resolved_media, &cast_item);
-            cast_item.has_item_id = true;
-            strlcpy(cast_item.item_id, resolved_item_id, sizeof(cast_item.item_id));
-            cast_item.stream_type = resolved_stream;
-            vesta_cast_sanitize_title(req_title, vesta_cast_media_to_title(resolved_media),
-                                      cast_item.title, sizeof(cast_item.title));
+                memset(&cast_item, 0, sizeof(cast_item));
+                cast_item.has_item_id = true;
+                strlcpy(cast_item.item_id, resolved_item_id, sizeof(cast_item.item_id));
+                cast_item.source_kind = VESTA_CAST_SOURCE_OWNER_LIBRARY;
+                cast_item.media_type = resolved_mtype;
+                cast_item.stream_type = resolved_stream;
+                strlcpy(cast_item.mime_type, req_mime, sizeof(cast_item.mime_type));
+                strlcpy(cast_item.media_url, req_url, sizeof(cast_item.media_url));
+                vesta_cast_sanitize_title(req_title, "Midia da Biblioteca",
+                                          cast_item.title, sizeof(cast_item.title));
+            }
         }
     }
 
@@ -1532,6 +1632,7 @@ static void process_command_job(const vesta_cmd_job_t *job)
                      final_status, final_reason, resp_data);
 
 cleanup:
+    mbedtls_platform_zeroize(&cast_item, sizeof(cast_item));
     free(env);
     cJSON_Delete(root);
 }
